@@ -59,8 +59,6 @@ import org.apache.spark.unsafe.types.UTF8String;
 
 /** Converts Spark's stable V1 file filters into Vortex expressions. */
 public final class SparkFilterToVortexExpression {
-    // Up to this many values a disjunction of equalities is cheap and prunes zones value by value.
-    private static final int MAX_IN_DISJUNCTION = 16;
     /** Spark SQL makes {@code -0.0} equal to {@code 0.0}, and makes all {@code NaN} values equal and greatest. */
     private static final FloatOrder SPARK_FLOAT_ORDER = FloatOrder.CANONICAL;
 
@@ -163,6 +161,8 @@ public final class SparkFilterToVortexExpression {
             return Optional.empty();
         }
         DataType dataType = column.get().dataType();
+        Expression field = column.get().expression();
+
         List<Expression> elements = new ArrayList<>(in.values().length);
         boolean holdsNull = false;
         for (Object value : in.values()) {
@@ -176,35 +176,25 @@ public final class SparkFilterToVortexExpression {
             }
             elements.add(literal.get());
         }
-        Expression field = column.get().expression();
+
+        if (elements.size() == 1 && !holdsNull) {
+            return Optional.of(compare(BinaryOp.EQ, dataType, field, elements.get(0)));
+        }
+
+        // A null element keeps SQL's three-valued IN, so a non-match beneath NOT stays null rather than true. The
+        // native set answers a list of any length in one pass, where an OR of equalities grows with the list. Float
+        // elements compare with Spark semantics; see compare(...).
+        Optional<Expression> elementType = literal(null, dataType);
+        if (elementType.isEmpty()) {
+            return Optional.empty();
+        }
         if (holdsNull) {
-            // A non-match must remain null beneath NOT.
-            return literal(null, dataType).map(elementType -> {
-                elements.add(elementType);
-                return Expression.in(
-                        field,
-                        Expression.literalList(elementType, true, elements.toArray(new Expression[0])),
-                        SPARK_FLOAT_ORDER);
-            });
+            elements.add(elementType.get());
         }
-        if (elements.isEmpty()) {
-            return Optional.of(Expression.literal(false));
-        }
-        if (elements.size() <= MAX_IN_DISJUNCTION) {
-            List<Expression> comparisons = new ArrayList<>(elements.size());
-            elements.forEach(element -> comparisons.add(compare(BinaryOp.EQ, dataType, field, element)));
-            return Optional.of(
-                    comparisons.size() == 1
-                            ? comparisons.get(0)
-                            : Expression.or(comparisons.toArray(new Expression[0])));
-        }
-        // A disjunction scans the column once per value, the set once in all. Float elements compare with Spark
-        // semantics; see compare(...).
-        return literal(null, dataType)
-                .map(elementType -> Expression.in(
-                        field,
-                        Expression.literalList(elementType, false, elements.toArray(new Expression[0])),
-                        SPARK_FLOAT_ORDER));
+        return Optional.of(Expression.in(
+                field,
+                Expression.literalList(elementType.get(), holdsNull, elements.toArray(new Expression[0])),
+                SPARK_FLOAT_ORDER));
     }
 
     /**
