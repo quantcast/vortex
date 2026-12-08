@@ -288,14 +288,16 @@ final class VortexOutputWriterTest {
     }
 
     @Test
-    void boundsMemoryAfterAnOutlier() {
+    void ignoresLegacyCapacityOverrideAfterAnOutlier() {
         StructType schema = new StructType().add("values", DataTypes.createArrayType(DataTypes.LongType, false), true);
         long[] large = new long[65536];
         Arrays.setAll(large, i -> i);
         List<String> expected = new ArrayList<>();
         expected.add(Arrays.toString(large).replace(" ", ""));
-        VortexOutputWriter writer =
-                writer("capacity.vortex", schema, Map.of(VortexOutputWriter.WRITE_BATCH_SIZE_OPTION, "1"));
+        VortexOutputWriter writer = writer(
+                "capacity.vortex",
+                schema,
+                Map.of(VortexOutputWriter.WRITE_BATCH_SIZE_OPTION, "1", "vortex.write.reset.capacity", "false"));
         BufferAllocator allocator = writer.allocator();
         long held;
         try {

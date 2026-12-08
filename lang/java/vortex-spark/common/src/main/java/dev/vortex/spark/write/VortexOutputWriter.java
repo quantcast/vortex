@@ -226,20 +226,20 @@ public final class VortexOutputWriter extends OutputWriter {
         }
     }
 
-    private void resetInitialCapacity(boolean includeFixedWidth) {
+    private void resetInitialCapacity(boolean resetAll) {
         int initialCapacity = Math.min(batchSize, INITIAL_VECTOR_CAPACITY);
         for (FieldVector vector : vectorSchemaRoot.getFieldVectors()) {
-            resetInitialCapacity(vector, initialCapacity, includeFixedWidth);
+            resetInitialCapacity(vector, initialCapacity, resetAll);
         }
     }
 
-    private static void resetInitialCapacity(FieldVector vector, int initialCapacity, boolean includeFixedWidth) {
-        if (!includeFixedWidth && vector instanceof StructVector) {
+    private static void resetInitialCapacity(FieldVector vector, int initialCapacity, boolean resetAll) {
+        if (!resetAll && vector instanceof StructVector) {
             // Structs preserve row counts. Evaluate list/map subtrees together because they multiply element counts.
             for (FieldVector child : vector.getChildrenFromFields()) {
                 resetInitialCapacity(child, initialCapacity, false);
             }
-        } else if (includeFixedWidth || (!(vector instanceof BaseFixedWidthVector) && capacityExcess(vector) > 0)) {
+        } else if (resetAll || (!(vector instanceof BaseFixedWidthVector) && capacityExcess(vector) > 0)) {
             vector.setInitialCapacity(initialCapacity);
         }
     }
