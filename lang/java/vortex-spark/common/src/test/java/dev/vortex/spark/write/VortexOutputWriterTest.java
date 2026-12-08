@@ -185,6 +185,26 @@ final class VortexOutputWriterTest {
     }
 
     @Test
+    void aBatchThatOnlyReachesTheByteLimitWhenItsNullsAreAllocatedDoesNotShrinkTheNext() {
+        StructType nested = new StructType();
+        for (int i = 0; i < 8; i++) {
+            nested = nested.add("v" + i, DataTypes.LongType);
+        }
+        StructType schema = new StructType().add("nested", nested);
+        VortexOutputWriter writer = writer(
+                "null-structs.vortex", schema, Map.of("batch.size", "4096", "vortex.write.batch.bytes", "65536"));
+        try {
+            for (int i = 1; i <= 4098; i++) {
+                writer.write(new GenericInternalRow(new Object[] {null}));
+                assertEquals(i % 4096, writer.batchRowCount());
+            }
+        } finally {
+            writer.close();
+        }
+        assertEquals(4098, readRows(writer.path()).size());
+    }
+
+    @Test
     void aThresholdSmallerThanOneRowsAllocationStillMakesProgress() {
         StructType schema = new StructType().add("id", DataTypes.LongType, false);
         VortexOutputWriter writer =

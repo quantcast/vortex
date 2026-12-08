@@ -235,9 +235,9 @@ public final class VortexOutputWriter extends OutputWriter {
                 fieldWriters[i].write(row, i);
             }
             batchRowCount++;
-            boolean reachedBytes = batchMemory != null && batchMemory.reached(vectorSchemaRoot, batchBytes);
-            if (batchRowCount >= batchSize || reachedBytes) {
-                writeBatch(reachedBytes);
+            if (batchRowCount >= batchSize
+                    || (batchMemory != null && batchMemory.reached(vectorSchemaRoot, batchBytes))) {
+                writeBatch();
             }
         } catch (IOException e) {
             writeFailure = e;
@@ -281,20 +281,22 @@ public final class VortexOutputWriter extends OutputWriter {
     }
 
     /** Hands the rows appended since the last batch to the Vortex writer. */
-    private void writeBatch(boolean reachedBytes) throws IOException {
+    private void writeBatch() throws IOException {
         if (batchRowCount == 0) {
             return;
         }
         vectorSchemaRoot.setRowCount(batchRowCount);
+        // Null slots are only allocated by setRowCount, so this is the batch's final size.
+        boolean overLimit = batchMemory != null && batchMemory.bytes(vectorSchemaRoot) >= batchBytes;
         peakBatchArrowBytes = Math.max(peakBatchArrowBytes, arrowBytes(vectorSchemaRoot.getFieldVectors()));
 
         vortexWriter.writeBatch(vectorSchemaRoot, allocator);
         batchCount++;
         peakBufferedBytes = Math.max(peakBufferedBytes, vortexWriter.bufferedBytes());
 
-        if (reachedBytes || capacityReset != CapacityReset.NEVER) {
-            // A byte-triggered flush must also discard fixed-width hints to preserve its smaller batch budget.
-            resetInitialCapacity(capacityReset == CapacityReset.ALWAYS || reachedBytes);
+        if (overLimit || capacityReset != CapacityReset.NEVER) {
+            // A batch at the byte limit also discards fixed-width hints, or the next one would fill on its first row.
+            resetInitialCapacity(capacityReset == CapacityReset.ALWAYS || overLimit);
         }
         vectorSchemaRoot.clear();
         for (ArrowFieldWriter<?> writer : fieldWriters) {
@@ -334,7 +336,7 @@ public final class VortexOutputWriter extends OutputWriter {
         VortexWriteSummary fileSummary = null;
         if (!aborting) {
             try {
-                writeBatch(false);
+                writeBatch();
             } catch (IOException e) {
                 failure = e;
             } catch (RuntimeException e) {
