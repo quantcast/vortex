@@ -39,6 +39,7 @@ use vortex::buffer::ByteBuffer;
 use vortex::buffer::ByteBufferMut;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
+use vortex::expr::ArrayExprExt;
 use vortex::expr::Expression;
 use vortex::expr::Lambda;
 use vortex::expr::col;
@@ -55,6 +56,7 @@ use vortex::file::VortexFile;
 use vortex::file::WriteOptionsSessionExt;
 use vortex::io::runtime::BlockingRuntime;
 use vortex::layout::LayoutChildType;
+use vortex::layout::LayoutPlugin;
 use vortex::layout::LayoutRef;
 use vortex::layout::VTable;
 use vortex::layout::layouts::list::List;
@@ -508,10 +510,10 @@ fn list_layouts(layout: &LayoutRef) -> VortexResult<String> {
 fn describe(layout: &LayoutRef, path: &str, out: &mut String) -> VortexResult<()> {
     let children = layout.children()?;
     let names: Vec<_> = layout.child_names().collect();
-    let is_list = layout.encoding_id() == List.id();
+    let is_list = layout.encoding_id() == VTable::id(&List);
     if is_list {
-        let metadata: String = layout
-            .metadata()
+        let metadata: String = LayoutPlugin::serialize(&List, layout.as_ref(), &VortexSession::empty())?
+            .metadata
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();

@@ -5,6 +5,7 @@ package dev.vortex.spark.read;
 
 import dev.vortex.api.Expression;
 import dev.vortex.api.Expression.BinaryOp;
+import dev.vortex.api.Expression.FloatOrder;
 import dev.vortex.api.Expression.TimeUnit;
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -60,6 +61,8 @@ import org.apache.spark.unsafe.types.UTF8String;
 public final class SparkFilterToVortexExpression {
     // Up to this many values a disjunction of equalities is cheap and prunes zones value by value.
     private static final int MAX_IN_DISJUNCTION = 16;
+    /** Spark SQL makes {@code -0.0} equal to {@code 0.0}, and makes all {@code NaN} values equal and greatest. */
+    private static final FloatOrder SPARK_FLOAT_ORDER = FloatOrder.CANONICAL;
 
     private SparkFilterToVortexExpression() {}
 
@@ -148,7 +151,7 @@ public final class SparkFilterToVortexExpression {
         Optional<Expression> literal = literal(value, column.get().dataType());
         return literal.map(expression -> {
             Expression field = column.get().expression();
-            Expression comparison = Expression.binary(op, field, expression);
+            Expression comparison = compare(op, column.get().dataType(), field, expression);
             // Null-safe equality must return false for a null field, including beneath NOT.
             return nullSafe ? Expression.and(Expression.isNotNull(field), comparison) : comparison;
         });
@@ -179,7 +182,9 @@ public final class SparkFilterToVortexExpression {
             return literal(null, dataType).map(elementType -> {
                 elements.add(elementType);
                 return Expression.in(
-                        field, Expression.literalList(elementType, true, elements.toArray(new Expression[0])));
+                        field,
+                        Expression.literalList(elementType, true, elements.toArray(new Expression[0])),
+                        SPARK_FLOAT_ORDER);
             });
         }
         if (elements.isEmpty()) {
@@ -187,16 +192,34 @@ public final class SparkFilterToVortexExpression {
         }
         if (elements.size() <= MAX_IN_DISJUNCTION) {
             List<Expression> comparisons = new ArrayList<>(elements.size());
-            elements.forEach(element -> comparisons.add(Expression.binary(BinaryOp.EQ, field, element)));
+            elements.forEach(element -> comparisons.add(compare(BinaryOp.EQ, dataType, field, element)));
             return Optional.of(
                     comparisons.size() == 1
                             ? comparisons.get(0)
                             : Expression.or(comparisons.toArray(new Expression[0])));
         }
-        // A disjunction scans the column once per value, the set once in all.
+        // A disjunction scans the column once per value, the set once in all. Float elements compare with Spark
+        // semantics; see compare(...).
         return literal(null, dataType)
                 .map(elementType -> Expression.in(
-                        field, Expression.literalList(elementType, false, elements.toArray(new Expression[0]))));
+                        field,
+                        Expression.literalList(elementType, false, elements.toArray(new Expression[0])),
+                        SPARK_FLOAT_ORDER));
+    }
+
+    /**
+     * Compare {@code lhs} with {@code rhs} with Spark semantics. Spark makes {@code -0.0} equal to {@code 0.0}, and
+     * makes all {@code NaN} values equal and greater than all other values. Vortex compares the bits of floats by
+     * default, and Spark cannot restore rows that the scan drops, so float comparisons use {@link #SPARK_FLOAT_ORDER}.
+     */
+    private static Expression compare(BinaryOp op, DataType dataType, Expression lhs, Expression rhs) {
+        return isFloat(dataType)
+                ? Expression.compare(op, SPARK_FLOAT_ORDER, lhs, rhs)
+                : Expression.binary(op, lhs, rhs);
+    }
+
+    private static boolean isFloat(DataType dataType) {
+        return dataType instanceof FloatType || dataType instanceof DoubleType;
     }
 
     private static Optional<Expression> stringMatch(
@@ -288,10 +311,12 @@ public final class SparkFilterToVortexExpression {
         if (dataType instanceof LongType) {
             return numericLiteral(value, Expression.DType.I64, number -> Expression.literal(number.longValue()));
         }
-        if (dataType instanceof FloatType || dataType instanceof DoubleType) {
-            // Vortex compares floats in total order, so -0.0 and 0.0 differ, while Spark treats them as equal.
-            // Spark cannot restore rows that Vortex drops, so keep these comparisons in Spark (see #10064).
-            return Optional.empty();
+        // Float comparisons must use SPARK_FLOAT_ORDER; see compare(...).
+        if (dataType instanceof FloatType) {
+            return numericLiteral(value, Expression.DType.F32, number -> Expression.literal(number.floatValue()));
+        }
+        if (dataType instanceof DoubleType) {
+            return numericLiteral(value, Expression.DType.F64, number -> Expression.literal(number.doubleValue()));
         }
         if (dataType instanceof StringType) {
             if (value == null) {

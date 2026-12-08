@@ -6,18 +6,28 @@
 use std::any::Any;
 use std::fmt;
 use std::fmt::Debug;
+use std::sync::Arc;
 
+use vortex_buffer::ByteBuffer;
 use vortex_session::SessionExt;
 use vortex_session::SessionGuard;
 use vortex_session::SessionVar;
+use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::footer::Footer;
+
+/// The largest user-defined metadata, in bytes, that the cache keeps for one file.
+///
+/// Larger metadata would take the room of many footers, so it is read again on each open.
+const MAX_CACHED_METADATA_BYTES: usize = 1024 * 1024;
 
 /// Session state for multi-file scanning.
 ///
 /// Provides a shared, in-memory footer cache so that repeated scans over the same files
-/// avoid redundant footer I/O. The cache is bounded by the approximate memory its footers hold
-/// (see [`Footer::approx_byte_size`]) and lives as long as the
+/// avoid redundant footer I/O. A file opened with its user-defined metadata also keeps that
+/// metadata in the cache, up to 1 MiB per file, so later opens that include metadata do not
+/// read it again. The cache is bounded by the approximate memory its entries hold (see
+/// [`Footer::approx_byte_size`]) and lives as long as the
 /// [`VortexSession`](vortex_session::VortexSession).
 ///
 /// # Future Work
@@ -26,7 +36,33 @@ use crate::footer::Footer;
 /// that single-file opens also benefit from session-level footer caching.
 #[derive(Clone)]
 pub struct MultiFileSession {
-    footer_cache: moka::sync::Cache<String, Footer>,
+    footer_cache: moka::sync::Cache<String, CachedFile>,
+}
+
+/// The cached parts of an opened file.
+#[derive(Clone)]
+pub(crate) struct CachedFile {
+    pub(crate) footer: Footer,
+    /// The user-defined metadata segments, when an open has loaded them.
+    pub(crate) metadata: Option<Arc<HashMap<String, ByteBuffer>>>,
+}
+
+impl CachedFile {
+    /// The approximate size of the entry in KiB, as the cache weigher expects, rounded up so
+    /// that no entry is free to cache.
+    fn weight(&self) -> u32 {
+        let footer_bytes = self.footer.approx_byte_size().unwrap_or(10 * 1024);
+        let metadata_bytes = self.metadata.as_deref().map_or(0, metadata_size);
+
+        u32::try_from((footer_bytes + metadata_bytes).div_ceil(1024).max(1)).unwrap_or(u32::MAX)
+    }
+}
+
+fn metadata_size(metadata: &HashMap<String, ByteBuffer>) -> usize {
+    metadata
+        .iter()
+        .map(|(key, value)| key.len() + value.len())
+        .sum()
 }
 
 impl MultiFileSession {
@@ -39,17 +75,10 @@ impl MultiFileSession {
             footer_cache: moka::sync::Cache::builder()
                 // Capacity and weigher are in KiB
                 .max_capacity(max_bytes / 1024)
-                .weigher(|_k, footer: &Footer| footer_weight_kib(footer))
+                .weigher(|_k, file: &CachedFile| file.weight())
                 .build(),
         }
     }
-}
-
-/// Weighs a footer in KiB, rounded up so that no footer is free to cache.
-fn footer_weight_kib(footer: &Footer) -> u32 {
-    footer.approx_byte_size().map_or(10, |bytes| {
-        u32::try_from(bytes.div_ceil(1024).max(1)).unwrap_or(u32::MAX)
-    })
 }
 
 impl Default for MultiFileSession {
@@ -69,12 +98,35 @@ impl Debug for MultiFileSession {
 impl MultiFileSession {
     /// Retrieve a cached footer for the given file path.
     pub fn get_footer(&self, path: &str) -> Option<Footer> {
+        self.footer_cache.get(path).map(|file| file.footer)
+    }
+
+    /// Retrieve the cached footer and metadata for the given file path.
+    pub(crate) fn get_file(&self, path: &str) -> Option<CachedFile> {
         self.footer_cache.get(path)
     }
 
-    /// Store a footer under the given file path.
-    pub(crate) fn put_footer(&self, path: &str, footer: Footer) {
-        self.footer_cache.insert(path.to_string(), footer);
+    /// Store a footer, and the metadata when it was loaded, under the given file path.
+    ///
+    /// An entry without metadata keeps the metadata that a concurrent open has already cached.
+    pub(crate) fn put_file(&self, path: &str, mut file: CachedFile) {
+        if file
+            .metadata
+            .as_deref()
+            .is_some_and(|metadata| metadata_size(metadata) > MAX_CACHED_METADATA_BYTES)
+        {
+            file.metadata = None;
+        }
+
+        self.footer_cache
+            .entry(path.to_string())
+            .and_upsert_with(|existing| match existing {
+                Some(existing) if file.metadata.is_none() => CachedFile {
+                    footer: file.footer,
+                    metadata: existing.into_value().metadata,
+                },
+                _ => file,
+            });
     }
 }
 
@@ -150,6 +202,13 @@ mod tests {
         Ok(StructArray::from_fields(&columns)?.into_array())
     }
 
+    fn cached(footer: Footer) -> CachedFile {
+        CachedFile {
+            footer,
+            metadata: None,
+        }
+    }
+
     async fn footer(groups: usize) -> VortexResult<Footer> {
         let mut buf = ByteBufferMut::empty();
         SESSION
@@ -183,7 +242,7 @@ mod tests {
         let wide = footer(100).await?;
         let session = MultiFileSession::new(16 << 20);
         for i in 0..50 {
-            session.put_footer(&format!("file-{i}.vortex"), wide.clone());
+            session.put_file(&format!("file-{i}.vortex"), cached(wide.clone()));
         }
         session.footer_cache.run_pending_tasks();
 
@@ -199,19 +258,19 @@ mod tests {
         let footer = footer(1).await?;
         for (bytes, kib) in [(0, 1), (1024, 1), (1025, 2)] {
             assert_eq!(
-                footer_weight_kib(&footer.clone().with_approx_byte_size(bytes)),
+                cached(footer.clone().with_approx_byte_size(bytes)).weight(),
                 kib
             );
         }
 
         let tiny = footer.clone().with_approx_byte_size(100);
         let session = MultiFileSession::new(16 << 10);
-        session.put_footer("tiny.vortex", tiny);
+        session.put_file("tiny.vortex", cached(tiny));
         session.footer_cache.run_pending_tasks();
         assert_eq!(session.footer_cache.weighted_size(), 1);
 
         let sub_kib = MultiFileSession::new(512);
-        sub_kib.put_footer("tiny.vortex", footer.with_approx_byte_size(100));
+        sub_kib.put_file("tiny.vortex", cached(footer.with_approx_byte_size(100)));
         sub_kib.footer_cache.run_pending_tasks();
         assert_eq!(sub_kib.footer_cache.entry_count(), 0);
         Ok(())

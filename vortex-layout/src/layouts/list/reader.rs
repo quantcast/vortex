@@ -24,8 +24,6 @@ use vortex_array::dtype::FieldMask;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
-use vortex_array::expr::BoundExpression;
-use vortex_array::expr::root;
 use vortex_array::match_each_signed_integer_ptype;
 use vortex_array::scalar::NumericOperator;
 use vortex_array::validity::Validity;
@@ -39,6 +37,9 @@ use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_mask::AllOr;
+use vortex_expr::ArrayExprExt;
+use vortex_expr::BoundExpression;
+use vortex_expr::root;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
@@ -252,7 +253,7 @@ impl ListReader {
     ) -> VortexResult<ArrayFuture> {
         // Crop to the smallest contiguous row range containing every selected list.
         let Some(selected_rows) = selected_row_range(&mask) else {
-            let empty = Canonical::empty(split.outer.dtype()).into_array();
+            let empty = Canonical::try_empty(split.outer.dtype())?.into_array();
             return Ok(async move { Ok(empty) }.boxed());
         };
 
@@ -891,24 +892,24 @@ mod tests {
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::assert_arrays_eq;
-    use vortex_array::expr::Expression;
-    use vortex_array::expr::Lambda;
-    use vortex_array::expr::cast;
-    use vortex_array::expr::checked_add;
-    use vortex_array::expr::col;
-    use vortex_array::expr::get_item;
-    use vortex_array::expr::gt;
-    use vortex_array::expr::is_not_null;
-    use vortex_array::expr::is_null;
-    use vortex_array::expr::lit;
-    use vortex_array::expr::mask;
-    use vortex_array::expr::pack;
-    use vortex_array::expr::select;
-    use vortex_array::expr::stats::Precision;
-    use vortex_array::expr::stats::Stat;
-    use vortex_array::expr::var;
     use vortex_array::match_each_signed_integer_ptype;
+    use vortex_array::stats::Precision;
+    use vortex_array::stats::Stat;
+    use vortex_expr::Lambda;
+    use vortex_expr::checked_add;
+    use vortex_expr::col;
+    use vortex_expr::get_item;
+    use vortex_expr::mask;
+    use vortex_expr::pack;
+    use vortex_expr::var;
+    use vortex_functions::expr::select;
     use vortex_buffer::buffer;
+    use vortex_expr::Expression;
+    use vortex_expr::cast;
+    use vortex_expr::gt;
+    use vortex_expr::is_not_null;
+    use vortex_expr::lit;
+    use vortex_functions::expr::is_null;
     use vortex_functions::expr::list_length;
     use vortex_functions::expr::list_sum;
     use vortex_functions::expr::list_transform;
