@@ -12,7 +12,6 @@ use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::aggregate_fn::AggregateFnId;
 use crate::aggregate_fn::AggregateFnPluginRef;
-use crate::aggregate_fn::AggregateFnRef;
 use crate::aggregate_fn::AggregateFnVTable;
 use crate::aggregate_fn::ExtensionStoragePushdown;
 use crate::aggregate_fn::fns::all_nan::AllNan;
@@ -36,6 +35,7 @@ use crate::aggregate_fn::fns::nan_count::NanCount;
 use crate::aggregate_fn::fns::null_count::NullCount;
 use crate::aggregate_fn::fns::sum::PrimitiveGroupedSumEncodingKernel;
 use crate::aggregate_fn::fns::sum::Sum;
+use crate::aggregate_fn::fns::sum_v2::BoolGroupedSumV2EncodingKernel;
 use crate::aggregate_fn::fns::sum_v2::PrimitiveGroupedSumV2EncodingKernel;
 use crate::aggregate_fn::fns::sum_v2::SumV2;
 use crate::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes;
@@ -43,6 +43,7 @@ use crate::aggregate_fn::kernels::DynAggregateKernel;
 use crate::aggregate_fn::kernels::DynGroupedAggregateKernel;
 use crate::array::ArrayId;
 use crate::array::VTable;
+use crate::arrays::Bool;
 use crate::arrays::Chunked;
 use crate::arrays::Dict;
 use crate::arrays::Primitive;
@@ -57,11 +58,7 @@ use crate::arrays::runend::compute::is_sorted::RunEndIsSortedKernel;
 use crate::arrays::runend::compute::min_max::RunEndMinMaxKernel;
 use crate::arrays::runend::compute::sum::RunEndSumKernel;
 use crate::arrays::widen::compute::aggregate::WidenArrayAggregate;
-use crate::dtype::DType;
 use crate::dtype::extension::ExtVTable;
-use crate::extension::datetime::Date;
-use crate::extension::datetime::Time;
-use crate::extension::datetime::Timestamp;
 
 /// Session state for aggregate functions and encoding-specific aggregate kernels.
 ///
@@ -132,12 +129,6 @@ impl Default for AggregateFnSession {
         this.register(SumV2);
         this.register(UncompressedSizeInBytes);
 
-        // Temporal extension types compare like their integer storage, so comparison-based
-        // aggregates are pushed down into it.
-        this.register_storage_ordered(Date);
-        this.register_storage_ordered(Time);
-        this.register_storage_ordered(Timestamp);
-
         // Register the built-in aggregate kernels.
         this.register_aggregate_kernel(Chunked.id(), None::<AggregateFnId>, &ChunkedArrayAggregate);
         this.register_aggregate_kernel(Dict.id(), Some(MinMax.id()), &DictMinMaxKernel);
@@ -167,6 +158,11 @@ impl Default for AggregateFnSession {
             SumV2.id(),
             &PrimitiveGroupedSumV2EncodingKernel,
         );
+        this.register_grouped_encoding_kernel(
+            Bool.id(),
+            SumV2.id(),
+            &BoolGroupedSumV2EncodingKernel,
+        );
 
         this
     }
@@ -190,27 +186,11 @@ impl AggregateFnSession {
     /// extension type `ext`, through [`ExtensionStoragePushdown`].
     ///
     /// Only call this when comparing two values of `ext` is the same as comparing their storage,
-    /// as for the temporal types and for UUIDs, which are stored big-endian. See
+    /// as for types whose storage preserves their value ordering. See
     /// [`ExtensionStoragePushdown`] for how to check.
     pub fn register_storage_ordered<E: ExtVTable>(&self, ext: E) {
         self.register(ExtensionStoragePushdown::new(IsSorted, ext.clone()));
         self.register(ExtensionStoragePushdown::new(MinMax, ext));
-    }
-
-    /// The default per-chunk zone statistics for a column of `input_dtype`, collected from every
-    /// registered aggregate's `zone_stat_default`.
-    ///
-    /// Each call scans the whole plugin registry, so this is intended to be called once per
-    /// column when a zoned writer is opened, not per chunk or per row.
-    pub fn zone_stat_defaults(&self, input_dtype: &DType) -> Vec<AggregateFnRef> {
-        self.registry.read(|registry| {
-            let mut fns: Vec<AggregateFnRef> = registry
-                .values()
-                .filter_map(|plugin| plugin.zone_stat_default(input_dtype))
-                .collect();
-            fns.sort_by_key(|f| f.id());
-            fns
-        })
     }
 
     /// Returns the aggregate kernel registered for `array_id` and `agg_fn_id`, if any.
@@ -291,6 +271,18 @@ impl AggregateFnSession {
         let id = array_id.into();
         let fn_id = agg_fn_id.into();
         self.grouped_encoding_kernels.insert((id, fn_id), kernel)
+    }
+
+    #[cfg(any(test, feature = "_test-harness"))]
+    pub fn retain_kernels(&self, mut keep: impl FnMut(&dyn std::fmt::Debug) -> bool) -> Self {
+        let kernels = AggregateKernelRegistry::default();
+        for (key, kernel) in self.kernels.snapshot().iter().filter(|(_, k)| keep(k)) {
+            kernels.insert(*key, *kernel);
+        }
+        Self {
+            kernels,
+            ..self.clone()
+        }
     }
 
     /// Captures the currently registered aggregate kernels, so repeated lookups skip the session

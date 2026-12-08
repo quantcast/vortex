@@ -3,12 +3,12 @@
 
 package dev.vortex.api;
 
-import com.google.common.base.Preconditions;
 import dev.vortex.VortexCleaner;
 import dev.vortex.io.NativeWritable;
 import dev.vortex.jni.NativeBuffers;
 import dev.vortex.jni.NativeWriter;
 import java.io.IOException;
+import java.lang.ref.Cleaner;
 import java.lang.ref.Reference;
 import java.util.HashMap;
 import java.util.Map;
@@ -36,25 +36,29 @@ import org.apache.arrow.vector.types.pojo.Schema;
  * <p>Call {@link #close()} to flush remaining batches and finalize the file. Call {@link #finish(Map)} instead to add
  * metadata segments that are known only after the last batch, for example a bloom filter of the written keys.
  *
- * <p>If the writer becomes unreachable without an explicit {@code close()}, {@link VortexCleaner} will flush and
- * release native resources as a backstop — but callers should always finalize explicitly so that I/O errors surface
- * through the normal call path.
+ * <p>If the writer becomes unreachable without an explicit {@code close()} or {@code finish()}, {@link VortexCleaner}
+ * aborts the writer and releases native resources without writing a footer — callers should always finalize explicitly
+ * so that data is flushed and I/O errors surface through the normal call path.
  */
 public final class VortexWriter implements AutoCloseable {
     private final long pointer;
     private final Schema arrowSchema;
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final Cleaner.Cleanable cleanable;
+    private boolean aborted;
     private volatile VortexWriteSummary summary;
     private double finalCompressionRatio = 1.0;
 
     private VortexWriter(long pointer, Schema arrowSchema) {
-        Preconditions.checkArgument(pointer != 0, "invalid writer pointer");
+        if (pointer == 0 || pointer == -1) {
+            throw new IllegalArgumentException("invalid writer pointer");
+        }
         this.pointer = pointer;
         this.arrowSchema = arrowSchema;
         AtomicBoolean closedRef = this.closed;
-        VortexCleaner.register(this, () -> {
+        this.cleanable = VortexCleaner.register(this, () -> {
             if (closedRef.compareAndSet(false, true)) {
-                NativeWriter.close(pointer);
+                NativeWriter.abort(pointer);
             }
         });
     }
@@ -210,11 +214,12 @@ public final class VortexWriter implements AutoCloseable {
                 } finally {
                     Reference.reachabilityFence(session);
                 }
-                if (pointer <= 0) {
+                if (pointer == 0 || pointer == -1) {
                     throw new IOException("failed to create writer for " + destination() + " (ptr=" + pointer + ")");
                 }
                 return new VortexWriter(pointer, arrowSchema);
             } finally {
+                Reference.reachabilityFence(session);
                 // Native code takes and releases the schema. If it failed before it took the schema, release it here.
                 if (ffi.snapshot().release != 0) {
                     ffi.release();
@@ -228,7 +233,9 @@ public final class VortexWriter implements AutoCloseable {
         }
 
         private void checkOptionsApply() {
-            Preconditions.checkState(uri != null, "options apply to uri destinations only");
+            if (uri == null) {
+                throw new IllegalStateException("options apply to uri destinations only");
+            }
         }
     }
 
@@ -241,7 +248,9 @@ public final class VortexWriter implements AutoCloseable {
      * @param allocator allocator for temporary C Data Interface metadata
      */
     public synchronized void writeBatch(VectorSchemaRoot root, BufferAllocator allocator) throws IOException {
-        Preconditions.checkState(!closed.get(), "writer already closed");
+        if (closed.get()) {
+            throw new IllegalStateException("writer already closed");
+        }
         if (!arrowSchema.equals(root.getSchema())) {
             throw new IOException("batch schema does not match writer schema");
         }
@@ -252,6 +261,7 @@ public final class VortexWriter implements AutoCloseable {
                     throw new IOException("failed to write batch");
                 }
             } finally {
+                Reference.reachabilityFence(this);
                 array.release();
             }
         } catch (RuntimeException e) {
@@ -267,7 +277,9 @@ public final class VortexWriter implements AutoCloseable {
      * {@link #writeBatch(VectorSchemaRoot, BufferAllocator)} for independently retained Java allocations.
      */
     public synchronized void writeBatch(long arrowArrayAddr, long arrowSchemaAddr) throws IOException {
-        Preconditions.checkState(!closed.get(), "writer already closed");
+        if (closed.get()) {
+            throw new IllegalStateException("writer already closed");
+        }
         final boolean ok;
         try {
             ok = NativeWriter.writeBatch(pointer, arrowArrayAddr, arrowSchemaAddr);
@@ -293,14 +305,20 @@ public final class VortexWriter implements AutoCloseable {
      * @param arrowArrayAddr address of an exported {@code ArrowArray} struct
      */
     public synchronized void writeBatch(long arrowArrayAddr) throws IOException {
-        Preconditions.checkState(!closed.get(), "writer already closed");
-        Preconditions.checkArgument(arrowArrayAddr != 0, "null arrow array address");
+        if (closed.get()) {
+            throw new IllegalStateException("writer already closed");
+        }
+        if (arrowArrayAddr == 0) {
+            throw new IllegalArgumentException("null arrow array address");
+        }
 
         final boolean ok;
         try {
             ok = NativeWriter.writeArray(pointer, arrowArrayAddr);
         } catch (RuntimeException e) {
             throw new IOException("failed to write batch", e);
+        } finally {
+            Reference.reachabilityFence(this);
         }
 
         if (!ok) {
@@ -319,15 +337,18 @@ public final class VortexWriter implements AutoCloseable {
         if (summary != null) {
             return summary.fileSize();
         }
-        Preconditions.checkState(!closed.get(), "writer closed without a write summary");
-        long bytesWritten;
+        if (closed.get()) {
+            throw new IllegalStateException("writer closed without a write summary");
+        }
         try {
-            bytesWritten = NativeWriter.bytesWritten(pointer);
+            long bytesWritten = NativeWriter.bytesWritten(pointer);
+            if (bytesWritten < 0) {
+                throw new IllegalStateException("native writer returned an invalid byte count");
+            }
+            return bytesWritten;
         } finally {
             Reference.reachabilityFence(this);
         }
-        Preconditions.checkState(bytesWritten >= 0, "native writer returned an invalid byte count");
-        return bytesWritten;
     }
 
     /**
@@ -342,15 +363,18 @@ public final class VortexWriter implements AutoCloseable {
         if (summary != null) {
             return 0;
         }
-        Preconditions.checkState(!closed.get(), "writer closed without a write summary");
-        long bufferedBytes;
+        if (closed.get()) {
+            throw new IllegalStateException("writer closed without a write summary");
+        }
         try {
-            bufferedBytes = NativeWriter.bufferedBytes(pointer);
+            long bufferedBytes = NativeWriter.bufferedBytes(pointer);
+            if (bufferedBytes < 0) {
+                throw new IllegalStateException("native writer returned an invalid buffered byte count");
+            }
+            return bufferedBytes;
         } finally {
             Reference.reachabilityFence(this);
         }
-        Preconditions.checkState(bufferedBytes >= 0, "native writer returned an invalid buffered byte count");
-        return bufferedBytes;
     }
 
     /**
@@ -369,10 +393,18 @@ public final class VortexWriter implements AutoCloseable {
         if (summary != null) {
             return summary.fileSize();
         }
-        Preconditions.checkState(!closed.get(), "writer closed without a write summary");
-        long estimatedSize = NativeWriter.estimatedSize(pointer);
-        Preconditions.checkState(estimatedSize >= 0, "native writer returned an invalid estimated size");
-        return estimatedSize;
+        if (closed.get()) {
+            throw new IllegalStateException("writer closed without a write summary");
+        }
+        try {
+            long estimatedSize = NativeWriter.estimatedSize(pointer);
+            if (estimatedSize < 0) {
+                throw new IllegalStateException("native writer returned an invalid estimated size");
+            }
+            return estimatedSize;
+        } finally {
+            Reference.reachabilityFence(this);
+        }
     }
 
     /**
@@ -387,10 +419,18 @@ public final class VortexWriter implements AutoCloseable {
         if (summary != null) {
             return finalCompressionRatio;
         }
-        Preconditions.checkState(!closed.get(), "writer closed without a write summary");
-        double ratio = NativeWriter.compressionRatio(pointer);
-        Preconditions.checkState(ratio >= 0, "native writer returned an invalid compression ratio");
-        return ratio;
+        if (closed.get()) {
+            throw new IllegalStateException("writer closed without a write summary");
+        }
+        try {
+            double ratio = NativeWriter.compressionRatio(pointer);
+            if (ratio < 0) {
+                throw new IllegalStateException("native writer returned an invalid compression ratio");
+            }
+            return ratio;
+        } finally {
+            Reference.reachabilityFence(this);
+        }
     }
 
     /**
@@ -418,7 +458,12 @@ public final class VortexWriter implements AutoCloseable {
      */
     public synchronized VortexWriteSummary finish(Map<String, byte[]> metadata) throws IOException {
         Objects.requireNonNull(metadata, "metadata");
-        Preconditions.checkState(!closed.get(), "writer already finished; metadata must be given to the first finish");
+        if (aborted) {
+            throw new IllegalStateException("writer already aborted");
+        }
+        if (closed.get()) {
+            throw new IllegalStateException("writer already finished; metadata must be given to the first finish");
+        }
 
         // Check and copy the entries before the native call consumes the writer.
         Map<String, byte[]> segments = new HashMap<>();
@@ -429,12 +474,17 @@ public final class VortexWriter implements AutoCloseable {
     }
 
     private VortexWriteSummary finishWith(Map<String, byte[]> metadata) throws IOException {
+        if (aborted) {
+            throw new IllegalStateException("writer already aborted");
+        }
         if (closed.compareAndSet(false, true)) {
             try {
                 finalCompressionRatio = NativeWriter.compressionRatio(pointer);
                 summary = NativeWriter.finish(pointer, metadata);
             } catch (RuntimeException e) {
                 throw new IOException("failed to close writer", e);
+            } finally {
+                cleanable.clean();
             }
         }
 
@@ -445,9 +495,29 @@ public final class VortexWriter implements AutoCloseable {
         return summary;
     }
 
-    /** Flush any pending batches and finalize the file. Idempotent. */
+    /**
+     * Cancel the write and release native resources without writing a footer or flushing the sink. Idempotent.
+     *
+     * <p>The output is left incomplete and unreadable. Has no effect if the writer has already been finished or
+     * aborted.
+     */
+    public synchronized void abort() {
+        if (closed.compareAndSet(false, true)) {
+            aborted = true;
+            try {
+                NativeWriter.abort(pointer);
+            } finally {
+                cleanable.clean();
+            }
+        }
+    }
+
+    /** Flush any pending batches and finalize the file, unless already aborted. Idempotent. */
     @Override
-    public void close() throws IOException {
+    public synchronized void close() throws IOException {
+        if (aborted) {
+            return;
+        }
         finish();
     }
 }

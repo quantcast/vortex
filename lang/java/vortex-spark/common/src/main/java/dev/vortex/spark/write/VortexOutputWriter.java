@@ -119,12 +119,12 @@ public final class VortexOutputWriter extends OutputWriter {
         this.options = options;
         this.writable = writable;
 
-        this.batchSize = configuredBatchSize(options);
-        this.batchBytes = configuredBatchBytes(options);
-        this.capacityReset = configuredCapacityReset(options);
-        this.batchMemory = batchBytes == 0 ? null : new ArrowBatchMemory();
-
         try {
+            this.batchSize = configuredBatchSize(options);
+            this.batchBytes = configuredBatchBytes(options);
+            this.capacityReset = configuredCapacityReset(options);
+            this.batchMemory = batchBytes == 0 ? null : new ArrowBatchMemory();
+
             this.allocator = batchMemory == null ? new RootAllocator() : new RootAllocator(batchMemory, Long.MAX_VALUE);
             var arrowSchema = SparkToArrowSchema.convert(schema);
 
@@ -148,7 +148,7 @@ public final class VortexOutputWriter extends OutputWriter {
         } catch (IOException e) {
             closeAfterInitializationFailure(e);
             throw new UncheckedIOException("Failed to initialize VortexOutputWriter for " + filePath, e);
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | Error e) {
             closeAfterInitializationFailure(e);
             throw e;
         }
@@ -343,9 +343,15 @@ public final class VortexOutputWriter extends OutputWriter {
         }
         if (vortexWriter != null) {
             try {
-                fileSummary = vortexWriter.finish();
+                if (aborting || failure != null) {
+                    vortexWriter.abort();
+                } else {
+                    fileSummary = vortexWriter.finish();
+                }
             } catch (IOException e) {
                 failure = addFailure(failure, e);
+            } catch (RuntimeException e) {
+                failure = addFailure(failure, new IOException("Failed to finalize Vortex writer", e));
             } finally {
                 vortexWriter = null;
             }
@@ -436,17 +442,31 @@ public final class VortexOutputWriter extends OutputWriter {
         return failure;
     }
 
-    private void closeAfterInitializationFailure(Exception failure) {
-        IOException closeFailure = closeArrowResources(null);
-        if (closeFailure != null) {
-            failure.addSuppressed(closeFailure);
+    private void closeAfterInitializationFailure(Throwable failure) {
+        if (vortexWriter != null) {
+            try {
+                vortexWriter.abort();
+            } catch (RuntimeException | Error e) {
+                failure.addSuppressed(e);
+            } finally {
+                vortexWriter = null;
+            }
         }
-        try {
-            writable.close();
-        } catch (IOException e) {
-            failure.addSuppressed(e);
+        IOException arrowFailure = closeArrowResources(null);
+        if (arrowFailure != null) {
+            failure.addSuppressed(arrowFailure);
         }
-        writable = null;
+        if (writable != null) {
+            try {
+                writable.close();
+            } catch (IOException | RuntimeException | Error e) {
+                failure.addSuppressed(e);
+            } finally {
+                writable = null;
+            }
+        }
+        session = null;
+        closed = true;
     }
 
     private static IOException addFailure(IOException failure, IOException additional) {

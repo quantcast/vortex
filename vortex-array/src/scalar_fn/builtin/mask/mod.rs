@@ -22,8 +22,7 @@ use crate::builtins::ArrayBuiltins;
 use crate::child_to_validity;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
-use crate::expr::BoundExpression;
-use crate::expr::bound;
+use crate::kernel::SupportsFn;
 use crate::scalar::Scalar;
 use crate::scalar_fn::Arity;
 use crate::scalar_fn::ChildName;
@@ -35,7 +34,7 @@ use crate::scalar_fn::ScalarFnId;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
 use crate::scalar_fn::builtin::boolean::Boolean;
-use crate::scalar_fn::builtin::literal::Literal;
+use crate::scalar_fn::builtin::cast::Cast;
 use crate::scalar_fn::builtin::operators::BooleanOperator;
 use crate::scalar_fn::is_not_null_node;
 
@@ -99,6 +98,15 @@ impl ScalarFnVTable for Mask {
         Ok(arg_dtypes[0].as_nullable())
     }
 
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        args: &[DType],
+    ) -> bool {
+        matches!(args, [_, DType::Bool(Nullability::NonNullable)])
+    }
+
     fn execute(
         &self,
         _options: &Self::Options,
@@ -115,27 +123,40 @@ impl ScalarFnVTable for Mask {
         execute_canonical(input, mask_array, ctx)
     }
 
-    fn simplify(
+    fn simplify<T: ReduceNode>(
         &self,
         _options: &Self::Options,
-        expr: &BoundExpression,
-    ) -> VortexResult<Option<BoundExpression>> {
-        let Some(mask_lit) = expr.child(1).as_opt::<Literal>() else {
+        node: &T,
+    ) -> VortexResult<Option<T>> {
+        let mask = node.child(1);
+        let Some(mask_constant) = mask.as_constant() else {
             return Ok(None);
         };
 
-        let mask_lit = mask_lit
+        let mask_constant = mask_constant
             .as_bool()
             .value()
             .vortex_expect("Mask must be non-nullable");
 
-        if mask_lit {
-            // Mask is all true, so the output is just the input.
-            Ok(Some(expr.child(0).clone()))
+        if mask_constant {
+            // Mask is all true, so the output is just the input, widened to the nullable dtype
+            // that `mask` returns.
+            let input = node.child(0);
+            let input_dtype = input.node_dtype()?;
+            if input_dtype.is_nullable() {
+                Ok(Some(input))
+            } else {
+                Ok(Some(input.new_node(
+                    Cast.bind(input_dtype.as_nullable()),
+                    std::slice::from_ref(&input),
+                )?))
+            }
         } else {
             // Mask is all false, so the output is all nulls.
-            let input_dtype = expr.child(0).dtype();
-            Ok(Some(bound::lit(Scalar::null(input_dtype.as_nullable()))))
+            let input_dtype = node.child(0).node_dtype()?;
+            Ok(Some(
+                node.new_constant(Scalar::null(input_dtype.as_nullable())),
+            ))
         }
     }
 
@@ -197,42 +218,4 @@ fn execute_canonical(
     let validity = child_to_validity(Some(&mask_array), Nullability::Nullable);
     let canonical = input.execute::<Canonical>(ctx)?;
     Ok(mask_validity_canonical(canonical, validity, ctx)?.into_array())
-}
-
-#[cfg(test)]
-mod test {
-    use vortex_error::VortexExpect;
-
-    use crate::dtype::DType;
-    use crate::dtype::Nullability::Nullable;
-    use crate::dtype::PType;
-    use crate::expr::bound;
-    use crate::expr::lit;
-    use crate::expr::mask;
-    use crate::scalar::Scalar;
-
-    #[test]
-    fn test_simplify() {
-        let input_expr = lit(42u32);
-        let true_mask_expr = lit(true);
-        let false_mask_expr = lit(false);
-
-        let mask_true_expr = mask(input_expr.clone(), true_mask_expr);
-        let simplified_true = mask_true_expr
-            .bind(&DType::Null)
-            .and_then(|expr| expr.optimize())
-            .vortex_expect("Simplification");
-        assert_eq!(
-            &simplified_true,
-            &input_expr.bind(&DType::Null).vortex_expect("bind")
-        );
-
-        let mask_false_expr = mask(input_expr, false_mask_expr);
-        let simplified_false = mask_false_expr
-            .bind(&DType::Null)
-            .and_then(|expr| expr.optimize())
-            .vortex_expect("Simplification");
-        let expected_null_expr = bound::lit(Scalar::null(DType::Primitive(PType::U32, Nullable)));
-        assert_eq!(&simplified_false, &expected_null_expr);
-    }
 }

@@ -56,6 +56,7 @@ impl Footprint {
             | DType::Decimal(..)
             | DType::Utf8(_)
             | DType::Binary(_)
+            | DType::FixedSizeBinary(..)
             | DType::Variant(_) => 0,
         }
     }

@@ -3,7 +3,6 @@
 
 package dev.vortex.jni;
 
-import com.google.common.base.Preconditions;
 import dev.vortex.api.Session;
 import dev.vortex.api.VortexColumnStatistics;
 import dev.vortex.io.NativeReadable;
@@ -68,9 +67,13 @@ public final class NativeFiles {
     public static Map<String, byte[]> readMetadata(Session session, NativeReadable readable) {
         Objects.requireNonNull(readable, "readable");
         String name = readable.name();
-        Preconditions.checkArgument(name != null && !name.isEmpty(), "readable reported an empty name");
+        if (name == null || name.isEmpty()) {
+            throw new IllegalArgumentException("readable reported an empty name");
+        }
         long length = readable.length();
-        Preconditions.checkArgument(length >= 0, "readable for %s reported negative length", name);
+        if (length < 0) {
+            throw new IllegalArgumentException(String.format("readable for %s reported negative length", name));
+        }
         try {
             return readMetadataFromReadable(session.nativePointer(), readable, name, length);
         } finally {
@@ -105,9 +108,13 @@ public final class NativeFiles {
     public static List<VortexColumnStatistics> readStatistics(Session session, NativeReadable readable) {
         Objects.requireNonNull(readable, "readable");
         String name = readable.name();
-        Preconditions.checkArgument(name != null && !name.isEmpty(), "readable reported an empty name");
+        if (name == null || name.isEmpty()) {
+            throw new IllegalArgumentException("readable reported an empty name");
+        }
         long length = readable.length();
-        Preconditions.checkArgument(length >= 0, "readable for %s reported negative length", name);
+        if (length < 0) {
+            throw new IllegalArgumentException(String.format("readable for %s reported negative length", name));
+        }
         try {
             return List.of(readStatisticsFromReadable(session.nativePointer(), readable, name, length));
         } finally {
@@ -144,9 +151,13 @@ public final class NativeFiles {
         Objects.requireNonNull(session, "session");
         Objects.requireNonNull(readable, "readable");
         String name = readable.name();
-        Preconditions.checkArgument(name != null && !name.isEmpty(), "readable reported an empty name");
+        if (name == null || name.isEmpty()) {
+            throw new IllegalArgumentException("readable reported an empty name");
+        }
         long length = readable.length();
-        Preconditions.checkArgument(length >= 0, "readable for %s reported negative length", name);
+        if (length < 0) {
+            throw new IllegalArgumentException(String.format("readable for %s reported negative length", name));
+        }
         try {
             return splitsFromReadable(session.nativePointer(), readable, name, length, columns);
         } finally {

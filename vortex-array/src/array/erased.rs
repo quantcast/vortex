@@ -32,6 +32,7 @@ use crate::IntoArray;
 use crate::VTable;
 use crate::aggregate_fn::fns::sum::sum;
 use crate::array::ArrayData;
+use crate::array::ArrayDataRef;
 use crate::array::ArrayId;
 use crate::array::ArrayInner;
 use crate::array::ArraySlots;
@@ -42,17 +43,19 @@ use crate::arrays::Constant;
 use crate::arrays::DictArray;
 use crate::arrays::FilterArray;
 use crate::arrays::SliceArray;
+use crate::block::BlockOp;
+use crate::block::BlockSource;
 use crate::buffer::BufferHandle;
 use crate::builders::ArrayBuilder;
 use crate::dtype::DType;
-use crate::expr::stats::Precision;
-use crate::expr::stats::Stat;
-use crate::expr::stats::StatsProviderExt;
 use crate::matcher::Matcher;
 use crate::optimizer::ArrayOptimizer;
 use crate::optimizer::OptimizedState;
 use crate::scalar::Scalar;
 use crate::scalar::ScalarValue;
+use crate::stats::Precision;
+use crate::stats::Stat;
+use crate::stats::StatsProviderExt;
 use crate::stats::StatsSetRef;
 use crate::validity::Validity;
 
@@ -94,6 +97,12 @@ impl ArrayRef {
         &self.0.data
     }
 
+    /// Takes the slots of this array when nothing else holds it, for the iterative drop of deep
+    /// trees.
+    pub(crate) fn take_slots_if_unique(&mut self) -> Option<ArraySlots> {
+        Arc::get_mut(&mut self.0).map(|inner| std::mem::take(&mut *inner.slots))
+    }
+
     /// Returns a mutable reference to the inner if this is the sole owner.
     ///
     /// The caller may change the array, so it is no longer known to be optimized.
@@ -103,6 +112,15 @@ impl ArrayRef {
         let inner = Arc::get_mut(&mut self.0)?;
         *inner.optimized.0.get_mut() = false;
         Some(inner)
+    }
+
+    pub(crate) unsafe fn inner_mut_unchecked<V: VTable>(
+        &mut self,
+    ) -> Option<&mut ArrayInner<ArrayData<V>>> {
+        let inner = self.inner_mut()?;
+        debug_assert!(inner.data.as_any().is::<ArrayData<V>>());
+        let typed = ptr::from_mut(inner).cast::<ArrayInner<ArrayData<V>>>();
+        Some(unsafe { &mut *typed })
     }
 
     /// Returns the record of whether the optimizer has already taken this array to its fixpoint.
@@ -178,7 +196,7 @@ impl ArrayHash for ArrayRef {
         self.0.dtype.hash(state);
         self.0.encoding_id.hash(state);
         self.0.slots.len().hash(state);
-        for slot in &self.0.slots {
+        for slot in self.0.slots.iter() {
             slot.array_hash(state, accuracy);
         }
         self.0
@@ -225,6 +243,13 @@ impl ArrayRef {
     #[inline]
     pub fn encoding_id(&self) -> ArrayId {
         self.0.encoding_id
+    }
+
+    /// Returns the array's vtable and data, without its children, as an [`ArrayDataRef`].
+    ///
+    /// This copies the encoding's data.
+    pub fn array_data(&self) -> ArrayDataRef {
+        self.0.data.array_data()
     }
 
     /// Performs a constant-time slice of the array.
@@ -400,6 +425,9 @@ impl ArrayRef {
     }
 
     /// Writes the array into the canonical builder.
+    ///
+    /// If this returns `Err`, the builder's contents are unspecified and callers must discard it
+    /// (see [`ArrayBuilder`]).
     pub fn append_to_builder(
         &self,
         builder: &mut dyn ArrayBuilder,
@@ -473,7 +501,10 @@ impl ArrayRef {
         self.as_opt::<Constant>().map(|a| a.data().scalar())
     }
 
-    /// Total size of the array in bytes, including all children and buffers.
+    /// Total length of the buffers in this array tree, including all children.
+    ///
+    /// This counts buffer payload bytes only. Array metadata, type information and in-memory
+    /// struct sizes are not included, so an encoding with no buffers may return zero.
     pub fn nbytes(&self) -> u64 {
         let mut nbytes = 0;
         for array in self.depth_first_traversal() {
@@ -545,7 +576,7 @@ impl ArrayRef {
     /// # Safety
     /// The caller must put back a slot with the same logical dtype and length before exposing the
     /// parent array, and must only use this for physical rewrites.
-    pub(crate) unsafe fn take_slot_unchecked(
+    pub unsafe fn take_slot_unchecked(
         mut self,
         slot_idx: usize,
     ) -> VortexResult<(ArrayRef, ArrayRef)> {
@@ -579,7 +610,7 @@ impl ArrayRef {
     /// # Safety
     /// The replacement must have the same logical dtype and length as the taken slot, and this
     /// must only be used for physical rewrites.
-    pub(crate) unsafe fn put_slot_unchecked(
+    pub unsafe fn put_slot_unchecked(
         mut self,
         slot_idx: usize,
         replacement: ArrayRef,
@@ -679,6 +710,24 @@ impl ArrayRef {
         self.0.data.reduce(self)
     }
 
+    /// See [`VTable::block_source`].
+    pub(crate) fn block_source(
+        &self,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Box<dyn BlockSource>>> {
+        self.0.data.block_source(self, ctx)
+    }
+
+    /// See [`VTable::block_op`].
+    pub(crate) fn block_op(
+        &self,
+        slot_idx: usize,
+        child_dtype: &DType,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Box<dyn BlockOp>>> {
+        self.0.data.block_op(self, slot_idx, child_dtype, ctx)
+    }
+
     pub(crate) fn execute_encoding(self, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
         let len = self.len();
         let dtype = self.dtype().clone();
@@ -717,7 +766,12 @@ impl ArrayRef {
         // step runs and possibly drops the last reference. Moving `self` in without an extra
         // `Arc` clone preserves uniqueness, so execute-time metadata cursors can use
         // `Arc::get_mut`.
-        let execute = self.0.data.execute_fn();
+        // The session's registry of `execute` steps first.
+        let execute = ctx
+            .registered_execute(self.0.encoding_id)
+            // TODO(joe): temporary until every encoding and scalar function registers its
+            // `execute` with the session; then an unregistered id becomes an error.
+            .unwrap_or_else(|| self.0.data.execute_fn());
         execute(self, ctx)
     }
 
