@@ -39,7 +39,6 @@ public final class VortexOutputWriterFactory extends OutputWriterFactory {
     public static void validate(VortexOptions options) {
         VortexOutputWriter.configuredBatchSize(options);
         VortexOutputWriter.configuredBatchBytes(options);
-        VortexOutputWriter.configuredCapacityReset(options);
         VortexOutputWriter.listLayout(options);
         options.getBoolean(VortexOutputWriter.COMPACT_OPTION, false);
         VortexSparkSession.validate(options);

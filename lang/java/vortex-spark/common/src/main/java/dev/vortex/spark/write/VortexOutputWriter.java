@@ -53,15 +53,6 @@ public final class VortexOutputWriter extends OutputWriter {
      */
     public static final String LIST_LAYOUT_OPTION = "vortex.listLayout";
 
-    /** Controls Arrow sizing resets after row-limit flushes; byte-triggered flushes always reset all hints. */
-    public static final String WRITE_RESET_CAPACITY_OPTION = "vortex.write.reset.capacity";
-
-    enum CapacityReset {
-        AUTO,
-        ALWAYS,
-        NEVER
-    }
-
     /** Boolean option preferring smaller files over read throughput. Off by default. */
     public static final String COMPACT_OPTION = "vortex.write.compact";
 
@@ -69,13 +60,12 @@ public final class VortexOutputWriter extends OutputWriter {
     private static final int MIN_BATCH_SIZE = 1;
     private static final int MAX_BATCH_SIZE = 65536; // 64K rows max per batch
     private static final int INITIAL_VECTOR_CAPACITY = 64;
-    private static final long AUTO_CAPACITY_MULTIPLIER = 4;
+    private static final long CAPACITY_UTILIZATION_MULTIPLIER = 4;
 
     private final String filePath;
     private final VortexOptions options;
     private final int batchSize;
     private final long batchBytes;
-    private final CapacityReset capacityReset;
     private final ArrowBatchMemory batchMemory;
     private NativeWritable writable;
 
@@ -122,7 +112,6 @@ public final class VortexOutputWriter extends OutputWriter {
         try {
             this.batchSize = configuredBatchSize(options);
             this.batchBytes = configuredBatchBytes(options);
-            this.capacityReset = configuredCapacityReset(options);
             this.batchMemory = batchBytes == 0 ? null : new ArrowBatchMemory();
 
             this.allocator = batchMemory == null ? new RootAllocator() : new RootAllocator(batchMemory, Long.MAX_VALUE);
@@ -195,19 +184,6 @@ public final class VortexOutputWriter extends OutputWriter {
         return bytes;
     }
 
-    /** Resolves the capacity policy before allocating Arrow buffers or opening native resources. */
-    static CapacityReset configuredCapacityReset(VortexOptions options) {
-        String value = options.get(WRITE_RESET_CAPACITY_OPTION).orElse("auto");
-        return switch (value.trim().toLowerCase(Locale.ROOT)) {
-            case "auto" -> CapacityReset.AUTO;
-            case "true" -> CapacityReset.ALWAYS;
-            case "false" -> CapacityReset.NEVER;
-            default ->
-                throw new IllegalArgumentException(
-                        WRITE_RESET_CAPACITY_OPTION + " must be auto, true, or false, got '" + value + "'");
-        };
-    }
-
     /**
      * Writes a single row to the Vortex file.
      *
@@ -250,20 +226,20 @@ public final class VortexOutputWriter extends OutputWriter {
         }
     }
 
-    private void resetInitialCapacity(boolean includeFixedWidth) {
+    private void resetInitialCapacity(boolean resetAll) {
         int initialCapacity = Math.min(batchSize, INITIAL_VECTOR_CAPACITY);
         for (FieldVector vector : vectorSchemaRoot.getFieldVectors()) {
-            resetInitialCapacity(vector, initialCapacity, includeFixedWidth);
+            resetInitialCapacity(vector, initialCapacity, resetAll);
         }
     }
 
-    private static void resetInitialCapacity(FieldVector vector, int initialCapacity, boolean includeFixedWidth) {
-        if (!includeFixedWidth && vector instanceof StructVector) {
+    private static void resetInitialCapacity(FieldVector vector, int initialCapacity, boolean resetAll) {
+        if (!resetAll && vector instanceof StructVector) {
             // Structs preserve row counts. Evaluate list/map subtrees together because they multiply element counts.
             for (FieldVector child : vector.getChildrenFromFields()) {
                 resetInitialCapacity(child, initialCapacity, false);
             }
-        } else if (includeFixedWidth || (!(vector instanceof BaseFixedWidthVector) && capacityExcess(vector) > 0)) {
+        } else if (resetAll || (!(vector instanceof BaseFixedWidthVector) && capacityExcess(vector) > 0)) {
             vector.setInitialCapacity(initialCapacity);
         }
     }
@@ -272,7 +248,7 @@ public final class VortexOutputWriter extends OutputWriter {
         // Keep ordinary allocation rounding; shrink only when the subtree uses less than a quarter of its buffers.
         long excess = 0;
         for (ArrowBuf buffer : vector.getFieldBuffers()) {
-            excess += buffer.capacity() - AUTO_CAPACITY_MULTIPLIER * buffer.readableBytes();
+            excess += buffer.capacity() - CAPACITY_UTILIZATION_MULTIPLIER * buffer.readableBytes();
         }
         for (FieldVector child : vector.getChildrenFromFields()) {
             excess += capacityExcess(child);
@@ -292,10 +268,8 @@ public final class VortexOutputWriter extends OutputWriter {
         batchCount++;
         peakBufferedBytes = Math.max(peakBufferedBytes, vortexWriter.bufferedBytes());
 
-        if (reachedBytes || capacityReset != CapacityReset.NEVER) {
-            // A byte-triggered flush must also discard fixed-width hints to preserve its smaller batch budget.
-            resetInitialCapacity(capacityReset == CapacityReset.ALWAYS || reachedBytes);
-        }
+        // A byte-triggered flush must also discard fixed-width hints to preserve its smaller batch budget.
+        resetInitialCapacity(reachedBytes);
         vectorSchemaRoot.clear();
         for (ArrowFieldWriter<?> writer : fieldWriters) {
             writer.reset();
