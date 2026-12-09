@@ -512,11 +512,12 @@ fn describe(layout: &LayoutRef, path: &str, out: &mut String) -> VortexResult<()
     let names: Vec<_> = layout.child_names().collect();
     let is_list = layout.encoding_id() == VTable::id(&List);
     if is_list {
-        let metadata: String = LayoutPlugin::serialize(&List, layout.as_ref(), &VortexSession::empty())?
-            .metadata
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let metadata: String =
+            LayoutPlugin::serialize(&List, layout.as_ref(), &VortexSession::empty())?
+                .metadata
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
         out.push_str(&format!(
             "{path}: {} rows={} metadata={metadata}",
             layout.dtype(),

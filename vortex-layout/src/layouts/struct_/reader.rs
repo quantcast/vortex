@@ -18,7 +18,6 @@ use vortex_array::dtype::Nullability;
 use vortex_array::dtype::RESERVED_VALIDITY_FIELD_NAME;
 use vortex_array::dtype::StructFields;
 use vortex_array::expr::BoundExpression;
-use vortex_expr::bound::and;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
@@ -29,6 +28,7 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_expr::analysis::AnnotationFn;
+use vortex_expr::bound::and;
 use vortex_expr::bound::cast;
 use vortex_expr::bound::get_item;
 use vortex_expr::bound::is_not_null;
@@ -36,12 +36,12 @@ use vortex_expr::bound::mask;
 use vortex_expr::bound::not;
 use vortex_expr::bound::pack;
 use vortex_expr::transform::partition_bound;
-use vortex_functions::list_transform::ListTransform;
-use vortex_functions::list_transform::ListTransformOptions;
 use vortex_expr::traversal::NodeExt;
 use vortex_expr::traversal::Transformed;
 use vortex_expr::traversal::TraversalOrder;
 use vortex_functions::is_null::IsNull;
+use vortex_functions::list_transform::ListTransform;
+use vortex_functions::list_transform::ListTransformOptions;
 use vortex_functions::select::Select;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
@@ -58,6 +58,7 @@ use crate::analysis::make_bound_free_field_annotator;
 use crate::expr_cache::WeakExprCache;
 use crate::layouts::partitioned::PartitionedEval;
 use crate::layouts::struct_::StructLayout;
+use crate::layouts::struct_::pruning::unmask_pruning_filter;
 use crate::segments::SegmentSource;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -84,6 +85,16 @@ impl From<Item> for FieldName {
     }
 }
 
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum PartitionMode {
+    /// Preserves the nulls introduced by the parent struct.
+    Exact,
+    /// May strip the parent struct's validity mask where doing so can only add false positives
+    /// (never drop a row that matched the original filter), so any zone ruled out by the
+    /// unmasked filter is also ruled out by the original filter.
+    Pruning,
+}
+
 pub struct StructReader {
     layout: StructLayout,
     name: Arc<str>,
@@ -97,6 +108,9 @@ pub struct StructReader {
 
     field_lookup: Option<HashMap<FieldName, usize>>,
     partitioned_expr_cache: WeakExprCache<Arc<OnceLock<Partitioned>>>,
+    /// Pruning may remove the parent mask. Cache its partition separately so exact reads
+    /// still apply the mask.
+    pruning_partitioned_expr_cache: Option<WeakExprCache<Arc<OnceLock<Partitioned>>>>,
 }
 
 impl StructReader {
@@ -153,6 +167,7 @@ impl StructReader {
             lazy_children,
             field_lookup,
             partitioned_expr_cache: WeakExprCache::with_shard_amount(8),
+            pruning_partitioned_expr_cache: nullable.then(|| WeakExprCache::with_shard_amount(8)),
         })
     }
 
@@ -200,39 +215,67 @@ impl StructReader {
     }
 
     /// Utility for partitioning an expression over the fields of a struct.
-    fn partition_expr(&self, expr: &BoundExpression) -> VortexResult<CachedPartitioned> {
+    fn partition_expr(
+        &self,
+        expr: &BoundExpression,
+        mode: PartitionMode,
+    ) -> VortexResult<CachedPartitioned> {
+        let mode = if self.dtype().is_nullable() {
+            mode
+        } else {
+            PartitionMode::Exact
+        };
+        let cache = match mode {
+            PartitionMode::Exact => &self.partitioned_expr_cache,
+            PartitionMode::Pruning => self
+                .pruning_partitioned_expr_cache
+                .as_ref()
+                .vortex_expect("nullable struct always initializes pruning_partitioned_expr_cache"),
+        };
+
         // Look up the cell under a shared shard lock; only a miss takes a write lock to insert an
         // empty cell (and periodically sweeps dead keys).
-        let cell = self
-            .partitioned_expr_cache
-            .get_or_insert_with(expr, || Arc::new(OnceLock::new()));
+        let cell = cache.get_or_insert_with(expr, || Arc::new(OnceLock::new()));
+
         // All map guards are dropped here, so partitioning runs outside any shard lock.
         // Concurrent misses may compute redundantly; `get_or_init` keeps a single winner.
-
         if cell.get().is_none() {
             // Cache the bound trees themselves: rebinding would create fresh child identity and
             // defeat downstream identity-keyed caches on every split.
-            let result = self.compute_partitioned_expr(expr)?;
+            let result = self.compute_partitioned_expr(expr, mode)?;
             cell.get_or_init(|| result);
         }
+
         Ok(CachedPartitioned(cell))
     }
 
-    fn compute_partitioned_expr(&self, expr: &BoundExpression) -> VortexResult<Partitioned> {
+    fn compute_partitioned_expr(
+        &self,
+        expr: &BoundExpression,
+        mode: PartitionMode,
+    ) -> VortexResult<Partitioned> {
         let expanded =
             expand_struct_root(expr.clone(), &self.expanded_root_expr, self.struct_fields())?;
 
         // Expansion can turn `$.a.b` into `mask($.a, is_not_null($)).b`. Optimizing moves the
         // field read below the mask so the partition reads only `a.b`. The scan has already
-        // declared its dtype, so keep the expanded expression if optimization changes its dtype.
-        let expr = if self.dtype().is_nullable()
+        // declared its dtype, so keep the expanded expression if optimization changes it. The
+        // expanded expression itself can differ: `$.f` of a nullable root is nullable, so its
+        // fields only regain their declared nullability once the partitions step into them.
+        let mut expr = if self.dtype().is_nullable()
             && let Some(optimized) = expanded.try_optimize_recursive()?
-            && optimized.dtype() == expanded.dtype()
+            && optimized.dtype() == expr.dtype()
         {
             optimized
         } else {
             expanded
         };
+
+        if mode == PartitionMode::Pruning {
+            // The nullable root expands to `mask(fields, validity)`. Pass just this struct's
+            // validity so each child reader remains responsible for its own mask.
+            expr = unmask_pruning_filter(expr, self.expanded_root_expr.child(1))?;
+        }
 
         // Partition the expression into expressions that can be evaluated
         // over individual coordinates.
@@ -652,7 +695,7 @@ impl LayoutReader for StructReader {
         mask: Mask,
     ) -> VortexResult<MaskFuture> {
         // Partition the expression into expressions that can be evaluated over individual fields
-        match &*self.partition_expr(expr)? {
+        match &*self.partition_expr(expr, PartitionMode::Pruning)? {
             Partitioned::Single(name, partition) => {
                 let reader = self.field_reader(name)?;
                 reader
@@ -694,7 +737,7 @@ impl LayoutReader for StructReader {
         mask: MaskFuture,
     ) -> VortexResult<MaskFuture> {
         // Partition the expression into expressions that can be evaluated over individual fields
-        match &*self.partition_expr(expr)? {
+        match &*self.partition_expr(expr, PartitionMode::Exact)? {
             Partitioned::Single(name, partition) => {
                 let reader = self.field_reader(name)?;
                 reader
@@ -735,7 +778,7 @@ impl LayoutReader for StructReader {
         mask_fut: MaskFuture,
     ) -> VortexResult<ArrayFuture> {
         // Partition the expression into expressions that can be evaluated over individual fields
-        match &*self.partition_expr(expr)? {
+        match &*self.partition_expr(expr, PartitionMode::Exact)? {
             Partitioned::Single(name, partition) => {
                 let reader = self.field_reader(name)?;
                 reader
@@ -1465,6 +1508,19 @@ mod tests {
         Ok(())
     }
 
+    /// Masking a nullable struct keeps the nullability of its fields.
+    #[rstest]
+    fn test_nullable_struct_projection_masked_to_null(
+        #[from(null_struct_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
+    ) -> VortexResult<()> {
+        let reader = layout.new_reader("".into(), segments, &SESSION, &Default::default())?;
+        let expr = mask(root(), lit(false)).bind(reader.dtype())?;
+        let project = reader.projection_evaluation(&(0..3), &expr, MaskFuture::new_true(3))?;
+        let result = block_on(move |_| project)?;
+        assert_eq!(result.dtype(), expr.dtype());
+        Ok(())
+    }
+
     /// Projecting a pruned nullable struct column, with `select` or a masked `pack`, reads only
     /// the fields it keeps, plus the struct validity.
     #[rstest]
@@ -1813,11 +1869,11 @@ mod tests {
             .vortex_expect("root reader is StructReader");
 
         let live = pack([("x", lit(1))], false.into()).bind(reader.dtype())?;
-        drop(struct_reader.partition_expr(&live)?);
+        drop(struct_reader.partition_expr(&live, super::PartitionMode::Exact)?);
 
         for _ in 0..(WeakExprCache::<Arc<OnceLock<Partitioned>>>::EVICT_INTERVAL - 1) {
             let dead = pack([("x", lit(2))], false.into()).bind(reader.dtype())?;
-            drop(struct_reader.partition_expr(&dead)?);
+            drop(struct_reader.partition_expr(&dead, super::PartitionMode::Exact)?);
         }
 
         // The sweep evicted all earlier dead constant projections while keeping `live` and the
