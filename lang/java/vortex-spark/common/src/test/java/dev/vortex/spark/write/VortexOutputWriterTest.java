@@ -48,8 +48,6 @@ import org.apache.spark.unsafe.types.UTF8String;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.CsvSource;
-import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 final class VortexOutputWriterTest {
@@ -309,23 +307,17 @@ final class VortexOutputWriterTest {
         assertEquals(5, readRows(writers.get(0).path()).size());
     }
 
-    @ParameterizedTest
-    @NullSource
-    @ValueSource(strings = {"auto", "true", "false"})
-    void capacityPolicyBoundsMemoryAfterAnOutlier(String policy) {
+    @Test
+    void ignoresLegacyCapacityOverrideAfterAnOutlier() {
         StructType schema = new StructType().add("values", DataTypes.createArrayType(DataTypes.LongType, false), true);
-        Map<String, String> values = policy == null
-                ? Map.of(VortexOutputWriter.WRITE_BATCH_SIZE_OPTION, "1")
-                : Map.of(
-                        VortexOutputWriter.WRITE_BATCH_SIZE_OPTION,
-                        "1",
-                        VortexOutputWriter.WRITE_RESET_CAPACITY_OPTION,
-                        policy);
         long[] large = new long[65536];
         Arrays.setAll(large, i -> i);
         List<String> expected = new ArrayList<>();
         expected.add(Arrays.toString(large).replace(" ", ""));
-        VortexOutputWriter writer = writer("capacity.vortex", schema, values);
+        VortexOutputWriter writer = writer(
+                "capacity.vortex",
+                schema,
+                Map.of(VortexOutputWriter.WRITE_BATCH_SIZE_OPTION, "1", "vortex.write.reset.capacity", "false"));
         BufferAllocator allocator = writer.allocator();
         long held;
         try {
@@ -340,14 +332,13 @@ final class VortexOutputWriterTest {
             writer.close();
         }
         long budget = 8L * 1024 * 1024;
-        assertTrue("false".equals(policy) ? held >= budget : held < budget, "retained " + held + " bytes");
+        assertTrue(held < budget, "retained " + held + " bytes");
         assertEquals(0, allocator.getAllocatedMemory());
         assertEquals(expected, readRows(writer.path()));
     }
 
-    @ParameterizedTest
-    @ValueSource(strings = {"auto", "true", "false"})
-    void everyCapacityPolicyResetsAfterAByteTriggeredFlush(String policy) {
+    @Test
+    void byteTriggeredFlushResetsCapacityAfterAnOutlier() {
         StructType schema = new StructType().add("values", DataTypes.createArrayType(DataTypes.LongType, false), true);
         long[] large = new long[16384];
         VortexOutputWriter writer = writer(
@@ -355,8 +346,7 @@ final class VortexOutputWriterTest {
                 schema,
                 Map.of(
                         VortexOutputWriter.WRITE_BATCH_SIZE_OPTION, "128",
-                        VortexOutputWriter.WRITE_BATCH_BYTES_OPTION, "65536",
-                        VortexOutputWriter.WRITE_RESET_CAPACITY_OPTION, policy));
+                        VortexOutputWriter.WRITE_BATCH_BYTES_OPTION, "65536"));
         try {
             writer.write(new GenericInternalRow(new Object[] {new GenericArrayData(large)}));
             assertEquals(0, writer.batchRowCount());
@@ -369,8 +359,8 @@ final class VortexOutputWriterTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"auto,0", "auto,1", "auto,2", "true,0", "true,1", "true,2", "false,0", "false,1", "false,2"})
-    void capacityPolicyPreservesRowBoundedFixedWidthHints(String policy, int structDepth) {
+    @ValueSource(ints = {0, 1, 2})
+    void rowLimitFlushPreservesFixedWidthHints(int structDepth) {
         StructType schema = new StructType().add("value", DataTypes.LongType, false);
         GenericInternalRow row = new GenericInternalRow(new Object[] {7L});
         String expected = "7";
@@ -380,13 +370,7 @@ final class VortexOutputWriterTest {
             expected = "{\"value\":" + expected + "}";
         }
         VortexOutputWriter writer = writer(
-                "fixed-width-capacity.vortex",
-                schema,
-                Map.of(
-                        VortexOutputWriter.WRITE_BATCH_SIZE_OPTION,
-                        "1024",
-                        VortexOutputWriter.WRITE_RESET_CAPACITY_OPTION,
-                        policy));
+                "fixed-width-capacity.vortex", schema, Map.of(VortexOutputWriter.WRITE_BATCH_SIZE_OPTION, "1024"));
         BufferAllocator allocator = writer.allocator();
         try {
             for (int i = 0; i < 1024; i++) {
@@ -397,9 +381,7 @@ final class VortexOutputWriterTest {
             long retained = allocator.getAllocatedMemory();
             writer.write(row);
             long allocated = allocator.getAllocatedMemory() - retained;
-            assertTrue(
-                    "true".equals(policy) ? allocated < 8192 : allocated >= 8192,
-                    "next batch allocated " + allocated + " bytes");
+            assertTrue(allocated >= 8192, "next batch allocated " + allocated + " bytes");
         } finally {
             writer.close();
         }
@@ -408,27 +390,15 @@ final class VortexOutputWriterTest {
     }
 
     @ParameterizedTest
-    @CsvSource({
-        "auto,string", "true,string", "false,string",
-        "auto,binary", "true,binary", "false,binary",
-        "auto,list", "true,list", "false,list",
-        "auto,map", "true,map", "false,map",
-        "auto,struct", "true,struct", "false,struct"
-    })
-    void autoRetainsUsefulCapacityAndShrinksAfterValuesGetSmaller(String policy, String shape) {
+    @ValueSource(strings = {"string", "binary", "list", "map", "struct"})
+    void retainsUsefulCapacityAndShrinksAfterValuesGetSmaller(String shape) {
         CapacityValue large = capacityValue(shape, 128);
         CapacityValue small = capacityValue(shape, 1);
         StructType schema = new StructType().add("value", large.type(), true);
         GenericInternalRow largeRow = new GenericInternalRow(new Object[] {large.value()});
         GenericInternalRow smallRow = new GenericInternalRow(new Object[] {small.value()});
-        VortexOutputWriter writer = writer(
-                "adaptive-capacity.vortex",
-                schema,
-                Map.of(
-                        VortexOutputWriter.WRITE_BATCH_SIZE_OPTION,
-                        "256",
-                        VortexOutputWriter.WRITE_RESET_CAPACITY_OPTION,
-                        policy));
+        VortexOutputWriter writer =
+                writer("adaptive-capacity.vortex", schema, Map.of(VortexOutputWriter.WRITE_BATCH_SIZE_OPTION, "256"));
         BufferAllocator allocator = writer.allocator();
         try {
             for (int i = 0; i < 256; i++) {
@@ -437,18 +407,14 @@ final class VortexOutputWriterTest {
             long retained = allocator.getAllocatedMemory();
             writer.write(smallRow);
             long allocated = allocator.getAllocatedMemory() - retained;
-            assertTrue(
-                    "true".equals(policy) ? allocated < 16384 : allocated >= 16384,
-                    "after a full batch, the next batch allocated " + allocated + " bytes");
+            assertTrue(allocated >= 16384, "after a full batch, the next batch allocated " + allocated + " bytes");
             for (int i = 1; i < 256; i++) {
                 writer.write(smallRow);
             }
             retained = allocator.getAllocatedMemory();
             writer.write(smallRow);
             allocated = allocator.getAllocatedMemory() - retained;
-            assertTrue(
-                    "false".equals(policy) ? allocated >= 16384 : allocated < 16384,
-                    "after a sparse batch, the next batch allocated " + allocated + " bytes");
+            assertTrue(allocated < 16384, "after a sparse batch, the next batch allocated " + allocated + " bytes");
         } finally {
             writer.close();
         }
@@ -491,17 +457,15 @@ final class VortexOutputWriterTest {
         };
     }
 
-    @ParameterizedTest
-    @ValueSource(strings = {"auto", "true", "false"})
-    void byteTriggeredFlushesResetFixedWidthHintsOnSteadyData(String policy) {
+    @Test
+    void byteTriggeredFlushesResetFixedWidthHintsOnSteadyData() {
         StructType schema = new StructType().add("id", DataTypes.LongType, false);
         VortexOutputWriter writer = writer(
                 "steady-byte-capacity.vortex",
                 schema,
                 Map.of(
                         VortexOutputWriter.WRITE_BATCH_SIZE_OPTION, "8192",
-                        VortexOutputWriter.WRITE_BATCH_BYTES_OPTION, "4096",
-                        VortexOutputWriter.WRITE_RESET_CAPACITY_OPTION, policy));
+                        VortexOutputWriter.WRITE_BATCH_BYTES_OPTION, "4096"));
         List<String> expected = new ArrayList<>();
         try {
             int firstBatchRows = 0;
@@ -522,24 +486,6 @@ final class VortexOutputWriterTest {
         }
         assertEquals(2, writer.summary().batchCount());
         assertEquals(expected, readRows(writer.path()));
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"", "sometimes"})
-    void invalidCapacityPoliciesAreRejectedOnTheDriver(String policy) {
-        IllegalArgumentException error = assertThrows(
-                IllegalArgumentException.class,
-                () -> VortexOutputWriterFactory.validate(
-                        options(Map.of(VortexOutputWriter.WRITE_RESET_CAPACITY_OPTION, policy))));
-        assertTrue(error.getMessage().contains(VortexOutputWriter.WRITE_RESET_CAPACITY_OPTION));
-    }
-
-    @ParameterizedTest
-    @CsvSource({"AUTO,AUTO", "' true ',ALWAYS", "FALSE,NEVER"})
-    void capacityPolicyValuesAreTrimmedAndCaseInsensitive(String value, VortexOutputWriter.CapacityReset expected) {
-        assertEquals(
-                expected,
-                VortexOutputWriter.configuredCapacityReset(options(Map.of("Vortex.Write.Reset.Capacity", value))));
     }
 
     @Test
