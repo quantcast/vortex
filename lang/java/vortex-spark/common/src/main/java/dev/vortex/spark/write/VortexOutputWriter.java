@@ -10,7 +10,7 @@ import dev.vortex.io.NativeWritable;
 import dev.vortex.relocated.org.apache.arrow.memory.ArrowBuf;
 import dev.vortex.relocated.org.apache.arrow.memory.BufferAllocator;
 import dev.vortex.relocated.org.apache.arrow.memory.RootAllocator;
-import dev.vortex.relocated.org.apache.arrow.vector.BaseFixedWidthVector;
+import dev.vortex.relocated.org.apache.arrow.vector.BaseVariableWidthVector;
 import dev.vortex.relocated.org.apache.arrow.vector.FieldVector;
 import dev.vortex.relocated.org.apache.arrow.vector.VectorSchemaRoot;
 import dev.vortex.relocated.org.apache.arrow.vector.complex.StructVector;
@@ -60,7 +60,6 @@ public final class VortexOutputWriter extends OutputWriter {
     private static final int MIN_BATCH_SIZE = 1;
     private static final int MAX_BATCH_SIZE = 65536; // 64K rows max per batch
     private static final int INITIAL_VECTOR_CAPACITY = 64;
-    private static final long CAPACITY_UTILIZATION_MULTIPLIER = 4;
 
     private final String filePath;
     private final VortexOptions options;
@@ -119,7 +118,7 @@ public final class VortexOutputWriter extends OutputWriter {
 
             this.vectorSchemaRoot = VectorSchemaRoot.create(arrowSchema, allocator);
             // Small start so writers that see few rows hold little memory; Arrow grows on demand.
-            resetInitialCapacity(true);
+            resetInitialCapacity();
             StructField[] fields = schema.fields();
             this.fieldWriters = new ArrowFieldWriter<?>[fields.length];
             for (int i = 0; i < fields.length; i++) {
@@ -211,9 +210,9 @@ public final class VortexOutputWriter extends OutputWriter {
                 fieldWriters[i].write(row, i);
             }
             batchRowCount++;
-            boolean reachedBytes = batchMemory != null && batchMemory.reached(vectorSchemaRoot, batchBytes);
-            if (batchRowCount >= batchSize || reachedBytes) {
-                writeBatch(reachedBytes);
+            if (batchRowCount >= batchSize
+                    || (batchMemory != null && batchMemory.reached(vectorSchemaRoot, batchBytes))) {
+                writeBatch();
             }
         } catch (IOException e) {
             writeFailure = e;
@@ -226,50 +225,68 @@ public final class VortexOutputWriter extends OutputWriter {
         }
     }
 
-    private void resetInitialCapacity(boolean resetAll) {
-        int initialCapacity = Math.min(batchSize, INITIAL_VECTOR_CAPACITY);
+    private void resetInitialCapacity() {
         for (FieldVector vector : vectorSchemaRoot.getFieldVectors()) {
-            resetInitialCapacity(vector, initialCapacity, resetAll);
+            vector.setInitialCapacity(initialCapacity());
         }
     }
 
-    private static void resetInitialCapacity(FieldVector vector, int initialCapacity, boolean resetAll) {
-        if (!resetAll && vector instanceof StructVector) {
-            // Structs preserve row counts. Evaluate list/map subtrees together because they multiply element counts.
-            for (FieldVector child : vector.getChildrenFromFields()) {
-                resetInitialCapacity(child, initialCapacity, false);
-            }
-        } else if (resetAll || (!(vector instanceof BaseFixedWidthVector) && capacityExcess(vector) > 0)) {
+    /** Resets the vectors whose buffers the batch just written left mostly unused. */
+    private void shrinkSparseVectors() {
+        for (FieldVector vector : vectorSchemaRoot.getFieldVectors()) {
+            shrinkIfSparse(vector, initialCapacity(), true);
+        }
+    }
+
+    /**
+     * Vectors holding one value per row grow at most to the batch's row count, so only their variable-width data can
+     * outgrow later batches. Below a list or map, vectors hold one value per element, so any of them can.
+     */
+    private static void shrinkIfSparse(FieldVector vector, int initialCapacity, boolean perRow) {
+        boolean bounded = perRow && !(vector instanceof BaseVariableWidthVector);
+        // Resetting a struct would reset every child with it.
+        if (!bounded && !(vector instanceof StructVector) && mostlyUnused(vector)) {
             vector.setInitialCapacity(initialCapacity);
         }
+        for (FieldVector child : vector.getChildrenFromFields()) {
+            shrinkIfSparse(child, initialCapacity, perRow && vector instanceof StructVector);
+        }
     }
 
-    private static long capacityExcess(FieldVector vector) {
-        // Keep ordinary allocation rounding; shrink only when the subtree uses less than a quarter of its buffers.
-        long excess = 0;
+    private int initialCapacity() {
+        return Math.min(batchSize, INITIAL_VECTOR_CAPACITY);
+    }
+
+    /** Whether the batch just written used less than a quarter of any of {@code vector}'s own buffers. */
+    private static boolean mostlyUnused(FieldVector vector) {
         for (ArrowBuf buffer : vector.getFieldBuffers()) {
-            excess += buffer.capacity() - CAPACITY_UTILIZATION_MULTIPLIER * buffer.readableBytes();
+            if (buffer.capacity() > 4 * buffer.readableBytes()) {
+                return true;
+            }
         }
-        for (FieldVector child : vector.getChildrenFromFields()) {
-            excess += capacityExcess(child);
-        }
-        return excess;
+        return false;
     }
 
     /** Hands the rows appended since the last batch to the Vortex writer. */
-    private void writeBatch(boolean reachedBytes) throws IOException {
+    private void writeBatch() throws IOException {
         if (batchRowCount == 0) {
             return;
         }
         vectorSchemaRoot.setRowCount(batchRowCount);
+        // Finalizing the row count can allocate null slots that were deferred while appending.
+        boolean overLimit = batchMemory != null && batchMemory.bytes(vectorSchemaRoot) >= batchBytes;
         peakBatchArrowBytes = Math.max(peakBatchArrowBytes, arrowBytes(vectorSchemaRoot.getFieldVectors()));
 
         vortexWriter.writeBatch(vectorSchemaRoot, allocator);
         batchCount++;
         peakBufferedBytes = Math.max(peakBufferedBytes, vortexWriter.bufferedBytes());
 
-        // A byte-triggered flush must also discard fixed-width hints to preserve its smaller batch budget.
-        resetInitialCapacity(reachedBytes);
+        // Reset a full batch's hints so its allocation does not trigger another flush on the next row.
+        if (overLimit) {
+            resetInitialCapacity();
+        } else {
+            shrinkSparseVectors();
+        }
         vectorSchemaRoot.clear();
         for (ArrowFieldWriter<?> writer : fieldWriters) {
             writer.reset();
@@ -308,7 +325,7 @@ public final class VortexOutputWriter extends OutputWriter {
         VortexWriteSummary fileSummary = null;
         if (!aborting) {
             try {
-                writeBatch(false);
+                writeBatch();
             } catch (IOException e) {
                 failure = e;
             } catch (RuntimeException e) {
@@ -388,6 +405,11 @@ public final class VortexOutputWriter extends OutputWriter {
     /** Package-private so tests can observe batch boundaries without depending on native scheduling. */
     int batchRowCount() {
         return batchRowCount;
+    }
+
+    /** Package-private so tests can measure the open batch's vectors. */
+    VectorSchemaRoot vectorSchemaRoot() {
+        return vectorSchemaRoot;
     }
 
     private IOException closeArrowResources(IOException failure) {

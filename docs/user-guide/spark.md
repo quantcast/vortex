@@ -167,15 +167,15 @@ derive the column and partition by it, for example `withColumn("year", year(col(
 | `vortex.write.compact`    | `false` | Write with the compact strategy: smaller files, slower reads. |
 | `vortex.listLayout`       | `false` | Store array columns in the unstable list layout; see below. |
 
-The byte threshold includes nested buffers and Arrow's allocation rounding. It is checked after
-each complete row, so one row or a buffer growth can exceed it. It bounds batching rather than
-total process memory: native code may retain earlier batches and allocate compression buffers.
+The byte threshold includes nested buffers and Arrow's allocation rounding. The writer checks it
+after each complete row, so one row or a buffer growth can exceed it. Arrow can also allocate null
+slots when finalizing the batch. Native code may retain earlier batches and allocate compression
+buffers.
 
-After a row-limit flush, a variable-width leaf or list/map subtree keeps its sizing hints
-when the batch used at least a quarter of its buffer capacity. Below that threshold, its
-hints reset to a small starting capacity. The first smaller batch can still inherit the
-previous large allocation. Fixed-width vectors at the root or inside structs keep their
-row-bounded hints. A byte-triggered flush resets every vector.
+After a batch reaches the byte threshold, every column starts the next batch with a small
+capacity. Otherwise, the writer reuses each vector's capacity unless the batch used less than a
+quarter of one of its buffers. This applies to string and binary vectors and vectors holding
+list or map elements. The first smaller batch can still inherit the previous large allocation.
 
 By default an array column is stored as whole chunks, so reading one field of the structs in an
 array reads every field of them. With `vortex.listLayout` set to `true`, the writer stores each

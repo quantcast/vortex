@@ -18,6 +18,7 @@ import dev.vortex.relocated.org.apache.arrow.memory.BufferAllocator;
 import dev.vortex.relocated.org.apache.arrow.memory.RootAllocator;
 import dev.vortex.relocated.org.apache.arrow.vector.FieldVector;
 import dev.vortex.relocated.org.apache.arrow.vector.VectorSchemaRoot;
+import dev.vortex.relocated.org.apache.arrow.vector.complex.StructVector;
 import dev.vortex.relocated.org.apache.arrow.vector.ipc.ArrowReader;
 import dev.vortex.spark.VortexOptions;
 import dev.vortex.spark.VortexSparkSession;
@@ -33,7 +34,9 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.catalyst.expressions.GenericInternalRow;
 import org.apache.spark.sql.catalyst.expressions.UnsafeProjection;
 import org.apache.spark.sql.catalyst.expressions.UnsafeRow;
@@ -180,6 +183,26 @@ final class VortexOutputWriterTest {
                         "2\t{\"s\":\"tail\"}",
                         "3\t{\"s\":\"last\"}"),
                 readRows(writer.path()));
+    }
+
+    @Test
+    void aBatchThatOnlyReachesTheByteLimitWhenItsNullsAreAllocatedDoesNotShrinkTheNext() {
+        StructType nested = new StructType();
+        for (int i = 0; i < 8; i++) {
+            nested = nested.add("v" + i, DataTypes.LongType);
+        }
+        StructType schema = new StructType().add("nested", nested);
+        VortexOutputWriter writer = writer(
+                "null-structs.vortex", schema, Map.of("batch.size", "4096", "vortex.write.batch.bytes", "65536"));
+        try {
+            for (int i = 1; i <= 4098; i++) {
+                writer.write(new GenericInternalRow(new Object[] {null}));
+                assertEquals(i % 4096, writer.batchRowCount());
+            }
+        } finally {
+            writer.close();
+        }
+        assertEquals(4098, readRows(writer.path()).size());
     }
 
     @Test
@@ -402,6 +425,74 @@ final class VortexOutputWriterTest {
         expected.addAll(Collections.nCopies(257, small.expected()));
         assertEquals(expected, readRows(writer.path()));
         assertEquals(0, allocator.getAllocatedMemory());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void fixedWidthFieldsKeepTheirCapacityWhileStringsBesideThemShrink(boolean inStruct) {
+        StructType fields = new StructType().add("n", DataTypes.LongType, false).add("s", DataTypes.StringType, false);
+        StructType schema = inStruct ? new StructType().add("value", fields, false) : fields;
+        VortexOutputWriter writer = writer("fixed-width-capacity.vortex", schema, Map.of("batch.size", "1024"));
+        Function<String, InternalRow> row = text -> {
+            InternalRow values = new GenericInternalRow(new Object[] {7L, UTF8String.fromString(text)});
+            return inStruct ? new GenericInternalRow(new Object[] {values}) : values;
+        };
+        try {
+            for (String text : new String[] {"x".repeat(128), "a"}) {
+                for (int i = 0; i < 1024; i++) {
+                    writer.write(row.apply(text));
+                }
+            }
+            writer.write(row.apply("a"));
+            VectorSchemaRoot root = writer.vectorSchemaRoot();
+            FieldVector parent = inStruct ? root.getVector("value") : null;
+            FieldVector n = inStruct ? (FieldVector) ((StructVector) parent).getChild("n") : root.getVector("n");
+            FieldVector s = inStruct ? (FieldVector) ((StructVector) parent).getChild("s") : root.getVector("s");
+            assertTrue(n.getValueCapacity() >= 1024, "n kept " + n.getValueCapacity() + " values");
+            long sBytes = s.getDataBuffer().capacity();
+            assertTrue(sBytes < 16384, "s kept " + sBytes + " bytes");
+        } finally {
+            writer.close();
+        }
+        assertEquals(2049, readRows(writer.path()).size());
+    }
+
+    @Test
+    void sparseMapValuesShrinkWhileTheirKeysStayDense() {
+        StructType schema = new StructType()
+                .add("m", DataTypes.createMapType(DataTypes.StringType, DataTypes.StringType, false), false);
+        VortexOutputWriter writer = writer("map-values.vortex", schema, Map.of("batch.size", "256"));
+        try {
+            for (int i = 0; i < 256; i++) {
+                writer.write(mapRow(128));
+            }
+            for (int i = 0; i < 256; i++) {
+                writer.write(mapRow(1));
+            }
+            // Four 256-byte keys a row fill about 256 KiB; values kept from the first batch would add 128 KiB.
+            long allocated = bytesAllocatedByWrite(writer, mapRow(1));
+            assertTrue(allocated < 320 * 1024, "the next batch allocated " + allocated + " bytes");
+        } finally {
+            writer.close();
+        }
+        assertEquals(513, readRows(writer.path()).size());
+    }
+
+    private static InternalRow mapRow(int valueLength) {
+        Object[] keys = new Object[4];
+        Object[] values = new Object[4];
+        for (int i = 0; i < 4; i++) {
+            keys[i] = UTF8String.fromString(i + "k".repeat(255));
+            values[i] = UTF8String.fromString("v".repeat(valueLength));
+        }
+        return new GenericInternalRow(
+                new Object[] {new ArrayBasedMapData(new GenericArrayData(keys), new GenericArrayData(values))});
+    }
+
+    /** The bytes the open batch's vectors hold after writing {@code row}, which starts a batch. */
+    private static long bytesAllocatedByWrite(VortexOutputWriter writer, InternalRow row) {
+        writer.write(row);
+        return new ArrowBatchMemory().bytes(writer.vectorSchemaRoot());
     }
 
     private record CapacityValue(DataType type, Object value, String expected) {}

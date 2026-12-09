@@ -7,9 +7,10 @@
 //!
 //! Each zone map has its own zone length and aggregates, so cheap statistics can cover short
 //! zones while larger ones cover long zones. A layout that a file holds has one zone map: its
-//! metadata stores the logical zone length in rows plus the aggregate functions present in the
-//! auxiliary table. During scans, pruning first evaluates a falsification predicate against a
-//! zones child and only forwards surviving rows to the underlying `data` child.
+//! metadata stores the logical zone length in rows, the aggregate functions present in the
+//! auxiliary table, and whether the zone statistics describe the logical column under nullable
+//! ancestors (see [`ZonedMetadata`]). During scans, pruning first evaluates a falsification
+//! predicate against a zones child and only forwards surviving rows to the underlying `data` child.
 
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
@@ -85,14 +86,22 @@ pub struct ZonedData {
     /// A zone map has no aggregates when the session does not know one of those that the
     /// metadata stores.
     zone_maps: Arc<[ZoneMapSpec]>,
+    /// Whether the zone statistics describe the logical column under nullable ancestors.
+    logical_stats: bool,
 }
 
 impl ZonedData {
     /// The data of a layout with `zone_maps`, of which there must be at least one.
-    pub(super) fn try_new(zone_maps: impl Into<Arc<[ZoneMapSpec]>>) -> VortexResult<Self> {
+    pub(super) fn try_new(
+        zone_maps: impl Into<Arc<[ZoneMapSpec]>>,
+        logical_stats: bool,
+    ) -> VortexResult<Self> {
         let zone_maps = zone_maps.into();
         vortex_ensure!(!zone_maps.is_empty(), "Zoned layout needs a zone map");
-        Ok(Self { zone_maps })
+        Ok(Self {
+            zone_maps,
+            logical_stats,
+        })
     }
 }
 
@@ -151,15 +160,11 @@ impl VTable for Zoned {
         session: &VortexSession,
         ctx: &LayoutReaderContext,
     ) -> VortexResult<LayoutReaderRef> {
-        // The reader prunes with the first zone map and ignores the others, which only prunes
-        // less. The zone table already has the schema of the zone map, so it is read as it is.
+        // Each zone table already has the schema of its zone map, so it is read as it is.
         ZonedReader::new_reader(
             layout,
-            layout
-                .zone_maps
-                .first()
-                .vortex_expect("a zoned layout has a zone map"),
-            root(),
+            &layout.zone_maps,
+            &root(),
             name,
             segment_source,
             session,
@@ -197,6 +202,11 @@ impl VTable for Zoned {
 impl ZonedLayout {
     /// Create a zoned layout from a data child, a zone-map child, a zone length, and the aggregate
     /// functions stored in the zone map.
+    ///
+    /// The zone map must describe the logical column: rows that a nullable ancestor nulls out
+    /// count as null, as [`ZonedStrategy`] writes them. The layout records this in its metadata.
+    ///
+    /// [`ZonedStrategy`]: crate::layouts::zoned::writer::ZonedStrategy
     pub fn try_new(
         data: LayoutRef,
         zones: LayoutRef,
@@ -209,8 +219,8 @@ impl ZonedLayout {
     /// Create a zoned layout from a data child and its zone maps, each a zone-map child, its zone
     /// length, and the aggregate functions it stores.
     ///
-    /// Readers and plans prune with the first zone map only, and a layout with several cannot
-    /// be serialized yet.
+    /// A reader prunes with every zone map. A plan prunes with the first only, and a layout
+    /// with several cannot be serialized yet.
     pub(crate) fn try_new_with_zone_maps(
         data: LayoutRef,
         zone_maps: impl IntoIterator<Item = (LayoutRef, NonZeroUsize, Arc<[AggregateFnRef]>)>,
@@ -237,7 +247,7 @@ impl ZonedLayout {
             row_count,
             Vec::new(),
             OwnedLayoutChildren::layout_children(children),
-            ZonedData::try_new(specs)?,
+            ZonedData::try_new(specs, true)?,
         )
         .into_typed())
     }
