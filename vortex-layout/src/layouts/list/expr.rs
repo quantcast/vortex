@@ -23,8 +23,8 @@ use vortex_functions::list_length::ListLength;
 use vortex_functions::list_transform::ListTransform;
 use vortex_functions::list_transform::ListTransformOptions;
 
-use crate::layouts::struct_::Item;
-use crate::layouts::struct_::step_into_struct_field;
+use crate::layouts::columnar::Item;
+use crate::layouts::columnar::step_into_struct_field;
 
 /// The minimal set of list children an expression needs for evaluation.
 ///

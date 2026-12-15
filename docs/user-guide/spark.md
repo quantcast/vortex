@@ -271,20 +271,21 @@ The connector does not bundle any Hadoop filesystem. To use `s3a://`, put
 depends on, on the driver and executor classpath, for example
 `--packages org.apache.hadoop:hadoop-aws:3.4.1` on Spark 4.0.
 
-| Option                     | Default | Description |
-|----------------------------|---------|-------------|
-| `vortex.readConcurrency`   | `0`     | Maximum Hadoop read upcalls per file; `0` uses the native default. |
-| `vortex.read.coalesce.distance` | `1048576` | Maximum gap in bytes between storage reads merged into one request; `0` merges only adjacent or overlapping reads. |
-| `vortex.read.coalesce.maxSize` | `16777216` | Maximum span in bytes of a merged read. Must be positive. |
-| `vortex.splitConcurrency`  | `0`     | Most row splits of a file decoded at once by one task; `0` uses the native default of four per core. Lowering this reduces memory held by concurrent split decoding and Arrow conversion. A scan with both a filter and a limit may also retain one trimmed array per split while preparing output. This does not cap total native memory or I/O read-ahead. |
-| `vortex.workerThreads`     | `4`     | Background threads driving Vortex futures. JVM-wide, and set once per JVM by the first read or write. |
-| `vortex.session.provider`  | —       | Fully-qualified name of a `VortexSessionProvider` supplying a custom session on the driver and on every executor. |
-| `vortex.aggregatePushdown` | `true`  | Answer `COUNT(*)` from file footers. |
-| `vortex.splitFiles`        | `true`  | Let Spark split a large file across tasks, as it does Parquet files. |
-| `vortex.mergeSchema`       | `false` | Merge every file's footer schema, rather than reading one footer. |
-| `vortex.stats.rowCount`    | `true`  | Read footer row counts for Spark statistics. |
-| `vortex.footerParallelism` | `8`     | Maximum concurrent footer reads, for schema merging and statistics. |
-| `vortex.stats.maxFiles`    | `1000`  | Skip footer row counts above this file count; `0` removes the bound. |
+| Option                          | Default    | Description |
+|---------------------------------|------------|-------------|
+| `vortex.readConcurrency`        | `0`        | Maximum Hadoop read upcalls per file; `0` uses the native default. |
+| `vortex.read.coalesce.distance` | `1048576`  | Maximum gap in bytes between storage reads that the reader merges into one request; `0` merges only adjacent or overlapping reads. A larger gap makes fewer requests but reads more bytes. |
+| `vortex.read.coalesce.maxSize`  | `16777216` | Maximum span in bytes of a merged read. Must be positive. |
+| `vortex.splitConcurrency`       | `0`        | Most row splits of a file decoded at once by one task; `0` uses the native default of four per core. Lowering this reduces memory held by concurrent split decoding and Arrow conversion. A scan with both a filter and a limit may also retain one trimmed array per split while preparing output. This does not cap total native memory or I/O read-ahead. |
+| `vortex.workerThreads`          | `4`        | Background threads driving Vortex futures. JVM-wide, and set once per JVM by the first read or write. |
+| `vortex.session.provider`       | —          | Fully-qualified name of a `VortexSessionProvider` supplying a custom session on the driver and on every executor. |
+| `vortex.aggregatePushdown`      | `true`     | Answer `COUNT(*)` from file footers. |
+| `vortex.splitFiles`             | `true`     | Let Spark split a large file across tasks, as it does Parquet files. |
+| `vortex.read.ordered`           | `false`    | Preserve the file's stored row order within each Spark file split. Use `ORDER BY` to order query results across splits and files. |
+| `vortex.mergeSchema`            | `false`     | Merge every file's footer schema, rather than reading one footer. |
+| `vortex.stats.rowCount`         | `true`     | Read footer row counts for Spark statistics. |
+| `vortex.footerParallelism`      | `8`        | Maximum concurrent footer reads, for schema merging and statistics. |
+| `vortex.stats.maxFiles`         | `1000`     | Skip footer row counts above this file count; `0` removes the bound. |
 
 Option names are matched without regard to case, as they are everywhere else in Spark.
 

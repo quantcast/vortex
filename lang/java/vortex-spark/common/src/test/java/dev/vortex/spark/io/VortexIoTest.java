@@ -149,6 +149,23 @@ final class VortexIoTest {
         assertEquals("https://storage.example", shipped.hadoopConf().get("fs.s3a.endpoint"));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void broadcastConfigurationSurvivesSparkSerialization(boolean kryo) {
+        Configuration conf = new Configuration(false);
+        conf.set("fs.s3a.endpoint", "https://storage.example");
+        SparkConf sparkConf = new SparkConf(false);
+        SerializerInstance serializer =
+                (kryo ? new KryoSerializer(sparkConf) : new JavaSerializer(sparkConf)).newInstance();
+        ClassTag<SerializableWritable<Configuration>> tag = ClassTag$.MODULE$.apply(SerializableWritable.class);
+
+        // A local task can reuse the driver's broadcast object. Round-trip it as a remote executor would.
+        SerializableWritable<Configuration> shipped =
+                serializer.deserialize(serializer.serialize(VortexIo.broadcastValue(conf), tag), tag);
+
+        assertEquals("https://storage.example", shipped.value().get("fs.s3a.endpoint"));
+    }
+
     private static VortexOptions options(String key, String value) {
         return VortexOptions.of(Map.of(key, value));
     }
