@@ -5,23 +5,42 @@ package dev.vortex.io;
 
 import java.io.Closeable;
 import java.io.EOFException;
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.ClosedByInterruptException;
+import java.nio.file.AccessDeniedException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * A {@link NativeReadable} that serves each of Vortex's concurrent reads from its own stream.
  *
  * <p>Streams are opened on demand and reused until this readable is closed, which waits for in-flight reads. Subclasses
  * supply {@link #openStream()}, and may observe successful reads through {@link #onBytesRead(long)}.
+ *
+ * <p>A read that fails on I/O is retried on a fresh stream after each of {@link #RETRY_BACKOFF_MILLIS}: a read fills
+ * one range of the source into the caller's buffer, so it can be repeated. A missing or short source, a denied one, and
+ * an interrupt aren't retried.
  */
 public abstract class PooledReadable implements NativeReadable {
+    private static final Logger LOG = LoggerFactory.getLogger(PooledReadable.class);
+
+    /**
+     * The pause before each retry of a read that failed on I/O. Object stores' clients retry a request themselves for a
+     * few seconds; these outlast a longer blip, such as S3 failing to respond for several seconds.
+     */
+    static final long[] RETRY_BACKOFF_MILLIS = {1_000, 4_000, 16_000};
+
     /** Largest scratch array retained for reuse on a pooled stream; bigger reads get a one-shot array. */
     private static final int SCRATCH_RETAIN_LIMIT = 1 << 20;
 
@@ -30,12 +49,20 @@ public abstract class PooledReadable implements NativeReadable {
     private final Queue<PooledStream> pool = new ConcurrentLinkedQueue<>();
     private final ReentrantReadWriteLock lifecycle = new ReentrantReadWriteLock();
     private volatile boolean closed = false;
+    /** Counted down by close(), to wake a read pausing before a retry. */
+    private final CountDownLatch closing = new CountDownLatch(1);
+
+    private final long[] retryBackoffMillis;
 
     /**
      * @param name stable unique name for this source, as required by {@link NativeReadable#name()}
      * @param length total size of the source in bytes
      */
     protected PooledReadable(String name, long length) {
+        this(name, length, RETRY_BACKOFF_MILLIS);
+    }
+
+    PooledReadable(String name, long length, long[] retryBackoffMillis) {
         if (name == null || name.isEmpty()) {
             throw new IllegalArgumentException("name is required");
         }
@@ -44,6 +71,7 @@ public abstract class PooledReadable implements NativeReadable {
         }
         this.name = name;
         this.length = length;
+        this.retryBackoffMillis = retryBackoffMillis.clone();
     }
 
     /** Opens one more handle on this source. Called whenever a read finds no free stream in the pool. */
@@ -87,20 +115,43 @@ public abstract class PooledReadable implements NativeReadable {
                     length));
         }
 
+        int start = buffer.position();
         PooledStream pooled = pool.poll();
-        if (pooled == null) {
-            pooled = new PooledStream(openStream());
-        }
-
-        try {
-            pooled.stream.readFully(position, buffer, pooled);
-        } catch (IOException | RuntimeException e) {
+        List<IOException> failures = new ArrayList<>();
+        for (int retry = 0; ; retry++) {
             try {
-                pooled.close();
-            } catch (IOException suppressed) {
-                e.addSuppressed(suppressed);
+                if (pooled == null) {
+                    pooled = new PooledStream(openStream());
+                }
+                pooled.stream.readFully(position, buffer, pooled);
+                break;
+            } catch (IOException | RuntimeException e) {
+                if (pooled != null) {
+                    try {
+                        pooled.close();
+                    } catch (IOException suppressed) {
+                        e.addSuppressed(suppressed);
+                    }
+                    pooled = null;
+                }
+                if (!(e instanceof IOException io) || !retryable(io) || retry == retryBackoffMillis.length) {
+                    failures.forEach(e::addSuppressed);
+                    throw e;
+                }
+                failures.add(io);
+                LOG.warn(
+                        "Read of {} bytes at position {} in {} failed, so it's read again on a new stream in {} ms"
+                                + " (retry {} of {})",
+                        requested,
+                        position,
+                        name,
+                        retryBackoffMillis[retry],
+                        retry + 1,
+                        retryBackoffMillis.length,
+                        e);
+                pause(retryBackoffMillis[retry], e);
+                buffer.position(start);
             }
-            throw e;
         }
 
         if (buffer.hasRemaining()) {
@@ -132,9 +183,40 @@ public abstract class PooledReadable implements NativeReadable {
         }
     }
 
+    /** Whether a read that failed with {@code failure} may succeed if it's tried again. */
+    static boolean retryable(IOException failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof EOFException
+                    || cause instanceof FileNotFoundException
+                    || cause instanceof AccessDeniedException
+                    || cause instanceof InterruptedIOException
+                    || cause instanceof ClosedByInterruptException) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Waits {@code millis} before a retry, unless this readable is closed or the thread interrupted meanwhile. */
+    private void pause(long millis, Exception failure) throws IOException {
+        try {
+            closing.await(millis, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            InterruptedIOException interrupted =
+                    new InterruptedIOException("Interrupted before retrying a read of " + name);
+            interrupted.addSuppressed(failure);
+            throw interrupted;
+        }
+        if (closed) {
+            throw new IOException("Closed before retrying a read of " + name, failure);
+        }
+    }
+
     @Override
     public void close() throws IOException {
         closed = true;
+        closing.countDown();
         try {
             // Task cancellation must not wait uninterruptibly behind a stalled storage request, but an
             // interrupted thread with nothing in flight should still close cleanly.
