@@ -10,6 +10,7 @@ use vortex_aggregates::min::Min;
 use vortex_aggregates::null_count::NullCount;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::StringLike;
 use vortex_array::scalar_fn::ScalarFnId;
@@ -87,6 +88,8 @@ pub fn initialize(session: &VortexSession) {
     stats.register_rewrite(DynamicComparisonAllNonNanStatsRewrite);
     stats.register_rewrite(DynamicExpressionStatsRewrite);
     stats.register_stat_derivation(LowerStatDerivation);
+    // Built only by the `IN` pruning rules, so registered only to execute.
+    session.kernels().register_scalar_fn(SetDisjoint);
 }
 
 #[derive(Debug)]
@@ -282,8 +285,8 @@ impl StatsRewriteRule for ListContainsAllNonNanStatsRewrite {
     }
 }
 
-/// Larger lists use one binary range lookup per zone instead of a test per element, or the
-/// list's overall bounds when the lookup's order does not match the comparison's.
+/// Larger lists of primitive, UTF-8 or binary elements compared in total order use one binary
+/// range lookup per zone instead of a test per element. Other larger lists use the list's bounds.
 const MAX_LIST_ELEMENT_FALSIFICATIONS: usize = 16;
 
 /// The smallest and largest non-null elements, or `None` when there are none or two elements
@@ -337,8 +340,9 @@ fn list_contains_falsify<P: NonNanProof>(
         return Ok(None);
     };
 
+    let nan_check = P::check(needle, session)?;
     // Only one rule emits non-float proofs, so skip the list work in the other.
-    if !P::EMIT_UNGUARDED_REWRITES && matches!(P::check(needle, session)?, NanCheck::NotNeeded) {
+    if !P::EMIT_UNGUARDED_REWRITES && matches!(nan_check, NanCheck::NotNeeded) {
         return Ok(None);
     }
 
@@ -355,6 +359,9 @@ fn list_contains_falsify<P: NonNanProof>(
     if elements.is_empty() {
         return Ok(P::EMIT_UNGUARDED_REWRITES.then(|| lit(true)));
     }
+    if matches!(nan_check, NanCheck::Unavailable) {
+        return Ok(None);
+    }
 
     let Some(stat_compare_mode) = list_contains_stat_compare_mode(compare_mode, needle.dtype())
     else {
@@ -369,7 +376,7 @@ fn list_contains_falsify<P: NonNanProof>(
     };
 
     let cmp = |operator, a, b| compare_with_mode(operator, stat_compare_mode, a, b);
-    let per_element = |elements: &[Scalar]| {
+    let per_element = || {
         and_collect(elements.iter().map(|value| {
             or(
                 cmp(CompareOperator::Lt, value_max.clone(), lit(value.clone())),
@@ -378,9 +385,13 @@ fn list_contains_falsify<P: NonNanProof>(
         }))
     };
     let value_predicate = if elements.len() <= MAX_LIST_ELEMENT_FALSIFICATIONS {
-        per_element(&elements)
-    } else if stat_compare_mode.is_total_order() && SortedValues::supports(list.element_dtype()) {
-        // `SortedValues` orders members as `Scalar` does, which is the total order.
+        per_element()
+    } else if stat_compare_mode.is_total_order()
+        && SortedValues::supports(list.element_dtype())
+        && [&value_min, &value_max]
+            .iter()
+            .all(|bound| bound.dtype().eq_ignore_nullability(list.element_dtype()))
+    {
         let values = SortedValues::new(list.element_dtype().clone(), elements);
         Some(SetDisjoint.try_new_bound_expr(values, [value_min.clone(), value_max.clone()])?)
     } else if let Some((low, high)) = non_null_bounds(&elements) {
@@ -389,7 +400,7 @@ fn list_contains_falsify<P: NonNanProof>(
             cmp(CompareOperator::Gt, value_min.clone(), lit(high.clone())),
         ))
     } else {
-        per_element(&elements)
+        per_element()
     };
     value_predicate
         .map(|value_predicate| with_non_nan_guards::<P>([needle], value_predicate, session))

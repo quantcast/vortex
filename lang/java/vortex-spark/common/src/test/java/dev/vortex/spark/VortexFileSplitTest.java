@@ -124,7 +124,12 @@ public final class VortexFileSplitTest {
         Path output = write(rows(ROWS).coalesce(1), "ordered", null);
         long fileSize = fileSizes(output).get(0);
         for (long splitSize : new long[] {fileSize + 1, fileSize / 2 + 1}) {
-            Dataset<Row> read = read(output, mode, splitSize, Map.of("VORTEX.READ.ORDERED", "TrUe"));
+            Dataset<Row> read = read(
+                    output, mode, splitSize, Map.of("VORTEX.READ.ORDERED", "TrUe", "vortex.splitConcurrency", "4"));
+            if (!mode.equals("v2")) {
+                String plan = read.queryExecution().executedPlan().toString();
+                assertTrue(plan.contains("Batched: " + !mode.equals("v1-rows")), plan);
+            }
             for (boolean filtered : new boolean[] {false, true}) {
                 Dataset<Row> selected = filtered ? read.filter("id >= 1000") : read;
                 String context = "mode=" + mode + " splitSize=" + splitSize + " filtered=" + filtered;

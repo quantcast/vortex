@@ -52,6 +52,11 @@ public final class VortexFooterReader {
 
     private VortexFooterReader() {}
 
+    /** Infers the data schema using case-sensitive field names. */
+    public static StructType inferSchema(List<FileStatus> files, VortexIo io, VortexOptions options) {
+        return inferSchema(files, io, options, true);
+    }
+
     /**
      * Infers the data schema of a Vortex dataset, or returns null when the listing holds no files at all.
      *
@@ -106,7 +111,7 @@ public final class VortexFooterReader {
                         String.format(
                                 Locale.ROOT,
                                 "Cannot merge the schema of %s with the schemas of the files before it: %s. "
-                                        + "Set the %s option to false to read the dataset with one file's schema.",
+                                        + "Set the %s option to false to infer the schema from the first Vortex file.",
                                 vortexFiles.get(i).path(),
                                 e.getMessage(),
                                 MERGE_SCHEMA_OPTION),
