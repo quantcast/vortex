@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import dev.vortex.io.NativeReadable;
 import java.io.EOFException;
@@ -16,6 +17,7 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.io.UncheckedIOException;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
@@ -103,6 +105,44 @@ final class HadoopReadableTest {
                     assertEquals("random", options.get("fs.option.openfile.read.policy"));
                 }
             }
+        }
+    }
+
+    @Test
+    void s3FailuresThatWouldRecurArentRetryableButAnUntranslatedSdkFailureIs() throws Exception {
+        assumeTrue(onClasspath("org.apache.hadoop.fs.s3a.HttpChannelEOFException")
+                && onClasspath("software.amazon.awssdk.core.exception.SdkClientException"));
+        Path file = write("s3-failures.vortex", content(64));
+        IOException droppedChannel = Class.forName("org.apache.hadoop.fs.s3a.HttpChannelEOFException")
+                .asSubclass(IOException.class)
+                .getConstructor(String.class, String.class, Throwable.class)
+                .newInstance("s3a://bucket/key", "The target server failed to respond", null);
+        IOException changed = Class.forName("org.apache.hadoop.fs.s3a.RemoteFileChangedException")
+                .asSubclass(IOException.class)
+                .getConstructor(String.class, String.class, String.class)
+                .newInstance("s3a://bucket/key", "read", "ETag changed");
+        Throwable dropped = (Throwable) Class.forName("software.amazon.awssdk.core.exception.SdkClientException")
+                .getMethod("create", String.class)
+                .invoke(null, "The target server failed to respond");
+        try (HadoopReadable readable = HadoopReadable.open(conf, file.toString())) {
+            assertFalse(readable.retryable(changed));
+            assertFalse(readable.retryable(new UncheckedIOException(changed)));
+            assertTrue(readable.retryable(dropped));
+            assertTrue(readable.retryable(droppedChannel));
+            assertTrue(readable.retryable(new SocketTimeoutException("Read timed out")));
+            assertFalse(readable.retryable(new InterruptedIOException("interrupted")));
+            assertFalse(readable.retryable(new EOFException("short")));
+            assertTrue(readable.retryable(new IOException("Stream is closed!")));
+            assertFalse(readable.retryable(new IllegalArgumentException("a bug")));
+        }
+    }
+
+    private static boolean onClasspath(String className) {
+        try {
+            Class.forName(className);
+            return true;
+        } catch (ClassNotFoundException e) {
+            return false;
         }
     }
 
