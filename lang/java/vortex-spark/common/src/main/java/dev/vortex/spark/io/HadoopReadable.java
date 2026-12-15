@@ -121,6 +121,40 @@ public final class HadoopReadable extends PooledReadable {
         bytesRead.accept(bytes);
     }
 
+    /**
+     * Not an end of stream S3A reports for a dropped connection; but also S3A's failures for an object that changed
+     * under the read or a request S3 rejected, and an SDK failure the SDK itself marks as not worth retrying. By class
+     * name, as S3A and the SDK are only on the classpath with S3.
+     */
+    @Override
+    protected boolean permanentFailure(Throwable cause) {
+        if (isA(cause, "org.apache.hadoop.fs.s3a.HttpChannelEOFException")) {
+            return false;
+        }
+        return super.permanentFailure(cause)
+                || isA(cause, "org.apache.hadoop.fs.s3a.RemoteFileChangedException")
+                || isA(cause, "org.apache.hadoop.fs.s3a.AWSBadRequestException")
+                || isA(cause, "software.amazon.awssdk.core.exception.NonRetryableException");
+    }
+
+    /** Also an AWS SDK client failure that reaches here untranslated, such as a connection S3 dropped. */
+    @Override
+    protected boolean transientFailure(Throwable cause) {
+        return super.transientFailure(cause)
+                || isA(cause, "software.amazon.awssdk.core.exception.SdkClientException")
+                || isA(cause, "com.amazonaws.SdkClientException");
+    }
+
+    /** Whether {@code failure}'s class is, or extends, the class named {@code className}. */
+    private static boolean isA(Throwable failure, String className) {
+        for (Class<?> type = failure.getClass(); type != null; type = type.getSuperclass()) {
+            if (type.getName().equals(className)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static final class HadoopStream implements PositionalStream {
         private final FSDataInputStream stream;
         // Hadoop mandates this capability probe: streams may implement ByteBufferPositionedReadable

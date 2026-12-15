@@ -11,6 +11,7 @@ import java.io.InterruptedIOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.ClosedByInterruptException;
 import java.nio.file.AccessDeniedException;
+import java.nio.file.NoSuchFileException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -28,9 +29,8 @@ import org.slf4j.LoggerFactory;
  * <p>Streams are opened on demand and reused until this readable is closed, which waits for in-flight reads. Subclasses
  * supply {@link #openStream()}, and may observe successful reads through {@link #onBytesRead(long)}.
  *
- * <p>A read that fails on I/O is retried on a fresh stream after each of {@link #RETRY_BACKOFF_MILLIS}: a read fills
- * one range of the source into the caller's buffer, so it can be repeated. A missing or short source, a denied one, and
- * an interrupt aren't retried.
+ * <p>A read that fails on I/O is retried on a fresh stream after 1, 4 and 16 s, unless {@link #retryable} says it would
+ * fail again: a read fills one range of the source into the caller's buffer, so it can be repeated.
  */
 public abstract class PooledReadable implements NativeReadable {
     private static final Logger LOG = LoggerFactory.getLogger(PooledReadable.class);
@@ -39,7 +39,7 @@ public abstract class PooledReadable implements NativeReadable {
      * The pause before each retry of a read that failed on I/O. Object stores' clients retry a request themselves for a
      * few seconds; these outlast a longer blip, such as S3 failing to respond for several seconds.
      */
-    static final long[] RETRY_BACKOFF_MILLIS = {1_000, 4_000, 16_000};
+    private static final long[] RETRY_BACKOFF_MILLIS = {1_000, 4_000, 16_000};
 
     /** Largest scratch array retained for reuse on a pooled stream; bigger reads get a one-shot array. */
     private static final int SCRATCH_RETAIN_LIMIT = 1 << 20;
@@ -48,8 +48,7 @@ public abstract class PooledReadable implements NativeReadable {
     private final long length;
     private final Queue<PooledStream> pool = new ConcurrentLinkedQueue<>();
     private final ReentrantReadWriteLock lifecycle = new ReentrantReadWriteLock();
-    private volatile boolean closed = false;
-    /** Counted down by close(), to wake a read pausing before a retry. */
+    /** Counted down by close(); also wakes a read pausing before a retry. */
     private final CountDownLatch closing = new CountDownLatch(1);
 
     private final long[] retryBackoffMillis;
@@ -71,7 +70,7 @@ public abstract class PooledReadable implements NativeReadable {
         }
         this.name = name;
         this.length = length;
-        this.retryBackoffMillis = retryBackoffMillis.clone();
+        this.retryBackoffMillis = retryBackoffMillis;
     }
 
     /** Opens one more handle on this source. Called whenever a read finds no free stream in the pool. */
@@ -101,7 +100,7 @@ public abstract class PooledReadable implements NativeReadable {
     }
 
     private void readFullyOpen(long position, ByteBuffer buffer) throws IOException {
-        if (closed) {
+        if (isClosed()) {
             throw new IllegalStateException(String.format("Cannot read %s: already closed", name));
         }
         int requested = buffer.remaining();
@@ -117,28 +116,18 @@ public abstract class PooledReadable implements NativeReadable {
 
         int start = buffer.position();
         PooledStream pooled = pool.poll();
-        List<IOException> failures = new ArrayList<>();
+        Exception earlier = null;
         for (int retry = 0; ; retry++) {
             try {
-                if (pooled == null) {
-                    pooled = new PooledStream(openStream());
-                }
-                pooled.stream.readFully(position, buffer, pooled);
+                pooled = readOnce(pooled, position, buffer);
                 break;
             } catch (IOException | RuntimeException e) {
-                if (pooled != null) {
-                    try {
-                        pooled.close();
-                    } catch (IOException suppressed) {
-                        e.addSuppressed(suppressed);
-                    }
-                    pooled = null;
+                if (earlier != null && earlier != e) {
+                    e.addSuppressed(earlier);
                 }
-                if (!(e instanceof IOException io) || !retryable(io) || retry == retryBackoffMillis.length) {
-                    failures.forEach(e::addSuppressed);
+                if (retry == retryBackoffMillis.length || !retryable(e)) {
                     throw e;
                 }
-                failures.add(io);
                 LOG.warn(
                         "Read of {} bytes at position {} in {} failed, so it's read again on a new stream in {} ms"
                                 + " (retry {} of {})",
@@ -149,8 +138,10 @@ public abstract class PooledReadable implements NativeReadable {
                         retry + 1,
                         retryBackoffMillis.length,
                         e);
+                earlier = e;
                 pause(retryBackoffMillis[retry], e);
                 buffer.position(start);
+                pooled = null;
             }
         }
 
@@ -172,7 +163,7 @@ public abstract class PooledReadable implements NativeReadable {
 
         onBytesRead(requested);
         pool.add(pooled);
-        if (closed) {
+        if (isClosed()) {
             // Racing with close(): make sure nothing this read returned to the pool leaks. The read
             // itself succeeded, so a failure to close an idle stream must not fail it retroactively.
             try {
@@ -183,24 +174,63 @@ public abstract class PooledReadable implements NativeReadable {
         }
     }
 
-    /** Whether a read that failed with {@code failure} may succeed if it's tried again. */
-    static boolean retryable(IOException failure) {
+    /** Reads the range on {@code pooled}, or on a new stream if it's null; closes the stream if the read fails. */
+    private PooledStream readOnce(PooledStream pooled, long position, ByteBuffer buffer) throws IOException {
+        PooledStream stream = pooled != null ? pooled : new PooledStream(openStream());
+        try {
+            stream.stream.readFully(position, buffer, stream);
+            return stream;
+        } catch (IOException | RuntimeException e) {
+            try {
+                stream.close();
+            } catch (IOException suppressed) {
+                e.addSuppressed(suppressed);
+            }
+            throw e;
+        }
+    }
+
+    /**
+     * Whether a read that failed with {@code failure} may succeed if it's tried again: one with a
+     * {@link #transientFailure} cause, unless a cause is an interrupt or {@link #permanentFailure}.
+     */
+    public final boolean retryable(Throwable failure) {
+        boolean transientCause = false;
         for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
-            if (cause instanceof EOFException
-                    || cause instanceof FileNotFoundException
-                    || cause instanceof AccessDeniedException
-                    || cause instanceof InterruptedIOException
-                    || cause instanceof ClosedByInterruptException) {
+            // SocketTimeoutException and its subclasses are InterruptedIOExceptions too, but are timeouts.
+            boolean interrupt =
+                    cause.getClass() == InterruptedIOException.class || cause instanceof ClosedByInterruptException;
+            if (interrupt || permanentFailure(cause)) {
                 return false;
             }
+            transientCause |= transientFailure(cause);
         }
-        return true;
+        return transientCause;
+    }
+
+    /** Whether {@code cause} means the read would fail the same way again: a missing, short or denied source. */
+    protected boolean permanentFailure(Throwable cause) {
+        return cause instanceof EOFException
+                || cause instanceof FileNotFoundException
+                || cause instanceof NoSuchFileException
+                || cause instanceof AccessDeniedException;
+    }
+
+    /** Whether {@code cause} is a failure a later read may not have, such as I/O. */
+    protected boolean transientFailure(Throwable cause) {
+        return cause instanceof IOException;
+    }
+
+    private boolean isClosed() {
+        return closing.getCount() == 0;
     }
 
     /** Waits {@code millis} before a retry, unless this readable is closed or the thread interrupted meanwhile. */
     private void pause(long millis, Exception failure) throws IOException {
         try {
-            closing.await(millis, TimeUnit.MILLISECONDS);
+            if (closing.await(millis, TimeUnit.MILLISECONDS)) {
+                throw new IOException("Closed before retrying a read of " + name, failure);
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             InterruptedIOException interrupted =
@@ -208,14 +238,10 @@ public abstract class PooledReadable implements NativeReadable {
             interrupted.addSuppressed(failure);
             throw interrupted;
         }
-        if (closed) {
-            throw new IOException("Closed before retrying a read of " + name, failure);
-        }
     }
 
     @Override
     public void close() throws IOException {
-        closed = true;
         closing.countDown();
         try {
             // Task cancellation must not wait uninterruptibly behind a stalled storage request, but an
