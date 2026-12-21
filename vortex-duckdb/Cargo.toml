@@ -41,6 +41,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 url = { workspace = true }
 vortex = { workspace = true, features = [
+    "custom-labels",
     "files",
     "hf",
     "tokio",
@@ -64,6 +65,7 @@ rstest = { workspace = true }
 tempfile = { workspace = true }
 vortex-array = { workspace = true, features = ["_test-harness"] }
 vortex-duckdb = { path = ".", features = ["static-extensions"] }
+vortex-json = { workspace = true }
 vortex-sequence = { workspace = true }
 wkb = { workspace = true }
 

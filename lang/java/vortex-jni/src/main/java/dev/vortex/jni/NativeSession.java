@@ -25,4 +25,10 @@ public final class NativeSession {
 
     /** The name of every edition the session knows, each one a name {@link #enableEdition} accepts. */
     public static native String[] knownEditions(long pointer);
+
+    /** Enable all the named editions, leaving the session unchanged if any name is unknown. */
+    public static native void enableEditions(long pointer, String[] editions);
+
+    /** Create a session with the given edition overrides for one writer. Free with {@link #free(long)}. */
+    public static native long newWriteSession(long pointer, String[] editions);
 }

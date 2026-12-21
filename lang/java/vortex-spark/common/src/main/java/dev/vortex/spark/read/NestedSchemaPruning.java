@@ -4,6 +4,7 @@
 package dev.vortex.spark.read;
 
 import dev.vortex.api.Expression;
+import dev.vortex.spark.SparkVariants;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -12,6 +13,7 @@ import java.util.Map;
 import java.util.TreeMap;
 import org.apache.spark.sql.types.ArrayType;
 import org.apache.spark.sql.types.DataType;
+import org.apache.spark.sql.types.MapType;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
 
@@ -68,17 +70,31 @@ final class NestedSchemaPruning {
     /**
      * For a struct the file stores, where each field Spark reads comes from: its position in the projected struct, or
      * {@code -1} for a field the file does not carry. {@code children} holds the shape of each struct field that needs
-     * one, and is {@code null} elsewhere. For an array, {@code element} is the shape of its elements instead.
+     * one, and is {@code null} elsewhere. For an array, {@code element} is the shape of its elements instead. A
+     * {@link #retyped} value is read as the type Spark asks for rather than the type its Arrow field converts to.
      */
     static final class Shape {
+        /** A value holding a variant that Spark reads as its storage struct of {@code metadata} and {@code value}. */
+        static final Shape RETYPED = new Shape(null, null, null, true);
+
         private final int[] slots;
         private final Shape[] children;
         private final Shape element;
+        private final boolean retyped;
 
         private Shape(int[] slots, Shape[] children, Shape element) {
+            this(slots, children, element, false);
+        }
+
+        private Shape(int[] slots, Shape[] children, Shape element, boolean retyped) {
             this.slots = slots;
             this.children = children;
             this.element = element;
+            this.retyped = retyped;
+        }
+
+        boolean retyped() {
+            return retyped;
         }
 
         int slot(int field) {
@@ -229,7 +245,25 @@ final class NestedSchemaPruning {
                     node.expression() == null ? null : Expression.listTransform(value, element, node.expression()),
                     node.shape() == null ? null : new Shape(null, null, node.shape()));
         }
-        return new Node(null, null);
+        return new Node(null, containsVariant(file) && !containsVariant(read) ? Shape.RETYPED : null);
+    }
+
+    private static boolean containsVariant(DataType type) {
+        if (SparkVariants.isVariant(type)) {
+            return true;
+        }
+        if (type instanceof StructType struct) {
+            for (StructField field : struct.fields()) {
+                if (containsVariant(field.dataType())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (type instanceof ArrayType array) {
+            return containsVariant(array.elementType());
+        }
+        return type instanceof MapType map && (containsVariant(map.keyType()) || containsVariant(map.valueType()));
     }
 
     /**
