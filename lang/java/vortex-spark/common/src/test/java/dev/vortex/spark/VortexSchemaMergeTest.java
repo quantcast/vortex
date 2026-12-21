@@ -295,27 +295,6 @@ public final class VortexSchemaMergeTest {
 
     private void writeCaseFile(Path file, String column, long value) throws IOException {
         Path staging = tempDir.resolve("staging_" + file.getParent().getFileName() + "_" + file.getFileName());
-        spark.range(value, value + 1)
-                .toDF(column)
-                .coalesce(1)
-                .write()
-                .format("vortex")
-                .save(staging.toString());
-        try (Stream<Path> files = Files.list(staging)) {
-            Path written = files.filter(path -> path.toString().endsWith(".vortex"))
-                    .findFirst()
-                    .orElseThrow();
-            Files.move(written, file);
-        }
-    }
-
-    private FileStatus fileStatus(Path file) throws IOException {
-        org.apache.hadoop.fs.Path path = new org.apache.hadoop.fs.Path(file.toUri());
-        return path.getFileSystem(spark.sparkContext().hadoopConfiguration()).getFileStatus(path);
-    }
-
-    private void writeCaseFile(Path file, String column, long value) throws IOException {
-        Path staging = tempDir.resolve("staging_" + file.getParent().getFileName() + "_" + file.getFileName());
         append(staging, new StructType().add(column, DataTypes.LongType, false), RowFactory.create(value));
         try (Stream<Path> files = Files.list(staging)) {
             Path written = files.filter(path -> path.toString().endsWith(".vortex"))

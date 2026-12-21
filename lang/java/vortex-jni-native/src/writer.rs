@@ -457,6 +457,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_createStream(
             session_write_options(session, compact).with_metadata_segments(metadata);
         // See the note in `create`: validate before the write task can start.
         write_options.validate_metadata()?;
+        write_options.validate_dtype(&write_schema)?;
 
         let writer = NativeWriter::start(
             session,
@@ -795,9 +796,11 @@ mod tests {
     use vortex::layout::VTable;
     use vortex::layout::layouts::flat::Flat;
     use vortex::layout::layouts::list::List;
+    use vortex::layout::session::LayoutSessionExt;
     use vortex::scan::ScanRequest;
     use vortex::session::SessionExt;
     use vortex::session::SessionVar;
+    use vortex::session::VortexSession;
     use vortex::session::registry::Id;
     use vortex_arrow::ExecuteArrowExt;
 
@@ -880,17 +883,20 @@ mod tests {
     }
 
     /// Layout ids in the tree, and every array id a flat leaf's segments may reference.
+    /// Collects the wire IDs, which can differ from a layout's in-memory ID, of every layout and
+    /// flat array under `layout`.
     fn file_ids(
+        session: &VortexSession,
         layout: &LayoutRef,
         layouts: &mut Vec<Id>,
         arrays: &mut Vec<Id>,
     ) -> VortexResult<()> {
-        layouts.push(layout.encoding_id());
+        layouts.push(session.layout_serialize(layout.as_ref())?.serialized_id);
         if let Some(flat) = layout.as_opt::<Flat>() {
             arrays.extend_from_slice(flat.array_ctx().ids());
         }
         for child in layout.children()? {
-            file_ids(&child, layouts, arrays)?;
+            file_ids(session, &child, layouts, arrays)?;
         }
         Ok(())
     }
@@ -914,7 +920,7 @@ mod tests {
 
         let file = session.open_options().open_buffer(bytes)?;
         let (mut layouts, mut arrays) = (Vec::new(), Vec::new());
-        file_ids(file.footer().layout(), &mut layouts, &mut arrays)?;
+        file_ids(&session, file.footer().layout(), &mut layouts, &mut arrays)?;
         assert!(layouts.contains(&List.id()));
         let editions = session.editions();
         let unstable = |kind| -> Vec<Id> {

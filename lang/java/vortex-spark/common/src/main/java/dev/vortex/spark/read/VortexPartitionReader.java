@@ -16,6 +16,7 @@ import dev.vortex.relocated.org.apache.arrow.vector.VectorSchemaRoot;
 import dev.vortex.relocated.org.apache.arrow.vector.ipc.ArrowReader;
 import dev.vortex.relocated.org.apache.arrow.vector.types.pojo.ArrowType;
 import dev.vortex.relocated.org.apache.arrow.vector.types.pojo.Field;
+import dev.vortex.spark.SparkVariants;
 import dev.vortex.spark.VortexOptions;
 import dev.vortex.spark.VortexSparkSession;
 import dev.vortex.spark.io.VortexFile;
@@ -38,6 +39,7 @@ import org.apache.spark.sql.sources.Filter;
 import org.apache.spark.sql.types.ArrayType;
 import org.apache.spark.sql.types.DataType;
 import org.apache.spark.sql.types.DataTypes;
+import org.apache.spark.sql.types.MapType;
 import org.apache.spark.sql.types.Metadata;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
@@ -188,6 +190,9 @@ public final class VortexPartitionReader implements PartitionReader<ColumnarBatc
     }
 
     private static DataType sparkType(Field field) {
+        if (SparkVariants.isVariant(field) && SparkVariants.variantType().isPresent()) {
+            return SparkVariants.variantType().get();
+        }
         // Extension types can export as Arrow structs without supporting native struct projections.
         if (field.getType() instanceof ArrowType.ExtensionType
                 || field.getMetadata().containsKey(ArrowType.ExtensionType.EXTENSION_METADATA_KEY_NAME)) {
@@ -198,6 +203,13 @@ public final class VortexPartitionReader implements PartitionReader<ColumnarBatc
         if (field.getType() instanceof ArrowType.List || field.getType() instanceof ArrowType.ListView) {
             Field element = field.getChildren().get(0);
             return new ArrayType(sparkType(element), element.isNullable());
+        }
+        if (field.getType() instanceof ArrowType.Map) {
+            List<Field> entry = field.getChildren().get(0).getChildren();
+            return new MapType(
+                    sparkType(entry.get(0)),
+                    sparkType(entry.get(1)),
+                    entry.get(1).isNullable());
         }
         if (!(field.getType() instanceof ArrowType.Struct)) {
             return DataTypes.NullType;

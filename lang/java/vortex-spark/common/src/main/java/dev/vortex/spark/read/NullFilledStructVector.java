@@ -34,6 +34,9 @@ final class NullFilledStructVector extends ColumnVector {
 
     /** Lays {@code vector}, a struct or array the file returned, out as {@code type} by {@code shape}. */
     static ColumnVector fill(ColumnVector vector, DataType type, NestedSchemaPruning.Shape shape, int rowCount) {
+        if (shape.retyped()) {
+            return new VortexArrowColumnVector(((VortexArrowColumnVector) vector).getValueVector(), type);
+        }
         return type instanceof ArrayType array
                 ? NullFilledArrayVector.of(vector, array, shape.element())
                 : of(vector, (StructType) type, shape, rowCount);
