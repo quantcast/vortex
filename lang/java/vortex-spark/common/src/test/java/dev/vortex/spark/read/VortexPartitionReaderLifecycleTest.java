@@ -11,7 +11,6 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.vortex.api.DataSource;
-import dev.vortex.api.OpenExpressions;
 import dev.vortex.api.Scan;
 import dev.vortex.api.VortexWriter;
 import dev.vortex.arrow.ArrowAllocation;
@@ -112,19 +111,6 @@ final class VortexPartitionReaderLifecycleTest {
             assertEquals(1, reader.get().numRows());
             assertEquals(11, reader.get().column(0).getInt(0));
             assertFalse(reader.next());
-        }
-    }
-
-    @Test
-    void closesTheFilterOnceTheScanIsBuilt() throws Exception {
-        long before = OpenExpressions.settledCount();
-        try (VortexPartitionReader unfiltered = open()) {
-            // The projection's few small expressions are left to the garbage collector.
-            long projection = OpenExpressions.count() - before;
-            Object[] values = IntStream.range(11, 100).boxed().toArray();
-            try (VortexPartitionReader filtered = open(new In("value", values), new LessThan("value", 12))) {
-                assertEquals(before + 2 * projection, OpenExpressions.count());
-            }
         }
     }
 

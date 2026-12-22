@@ -76,39 +76,32 @@ public final class SparkFilterToVortexExpression {
     }
 
     /**
-     * Converts a filter, returning empty when its operator, column, or literal is unsupported. The caller closes the
-     * expression.
+     * Converts the conjunction of {@code filters}, leaving out each one whose operator, column, or literal is
+     * unsupported, or returns empty when all are. The caller closes the expression.
      */
-    public static Optional<Expression> convert(Filter filter, StructType dataSchema) {
+    static Optional<Expression> convert(Filter[] filters, StructType dataSchema) {
         try (Owned owned = new Owned()) {
-            return owned.release(convert(filter, dataSchema, owned));
-        }
-    }
-
-    /**
-     * Converts the conjunction of {@code filters}, leaving out each one that is unsupported, or returns empty when all
-     * are. The caller closes the expression.
-     */
-    static Optional<Expression> convertSupported(Filter[] filters, StructType dataSchema) {
-        try (Owned owned = new Owned()) {
-            Expression combined = null;
+            List<Expression> converted = new ArrayList<>(filters.length);
             for (Filter filter : filters) {
-                Optional<Expression> converted = convert(filter, dataSchema, owned);
-                if (converted.isPresent()) {
-                    combined =
-                            combined == null ? converted.get() : owned.add(Expression.and(combined, converted.get()));
-                }
+                convert(filter, dataSchema, owned).ifPresent(converted::add);
             }
-            return owned.release(Optional.ofNullable(combined));
+            return converted.isEmpty()
+                    ? Optional.empty()
+                    : Optional.of(Expression.and(converted.toArray(new Expression[0])));
         }
     }
 
     private static Optional<Expression> convert(Filter filter, StructType dataSchema, Owned owned) {
+        return convertNode(filter, dataSchema, owned).map(owned::add);
+    }
+
+    /** Converts {@code filter}. {@code owned} holds all it creates but the result, which the caller adds. */
+    private static Optional<Expression> convertNode(Filter filter, StructType dataSchema, Owned owned) {
         if (filter instanceof AlwaysTrue) {
-            return Optional.of(owned.add(Expression.literal(true)));
+            return Optional.of(Expression.literal(true));
         }
         if (filter instanceof AlwaysFalse) {
-            return Optional.of(owned.add(Expression.literal(false)));
+            return Optional.of(Expression.literal(false));
         }
         if (filter instanceof And and) {
             return combine(and.left(), and.right(), dataSchema, true, owned);
@@ -117,26 +110,20 @@ public final class SparkFilterToVortexExpression {
             return combine(or.left(), or.right(), dataSchema, false, owned);
         }
         if (filter instanceof Not not) {
-            return convert(not.child(), dataSchema, owned).map(Expression::not).map(owned::add);
+            return convert(not.child(), dataSchema, owned).map(Expression::not);
         }
         if (filter instanceof IsNull isNull) {
-            return column(isNull, isNull.attribute(), dataSchema, owned)
-                    .map(Expression::isNull)
-                    .map(owned::add);
+            return column(isNull, isNull.attribute(), dataSchema, owned).map(Expression::isNull);
         }
         if (filter instanceof IsNotNull isNotNull) {
-            return column(isNotNull, isNotNull.attribute(), dataSchema, owned)
-                    .map(Expression::isNotNull)
-                    .map(owned::add);
+            return column(isNotNull, isNotNull.attribute(), dataSchema, owned).map(Expression::isNotNull);
         }
         if (filter instanceof EqualTo equal) {
             return comparison(equal, equal.attribute(), equal.value(), dataSchema, BinaryOp.EQ, false, owned);
         }
         if (filter instanceof EqualNullSafe equal) {
             if (equal.value() == null) {
-                return column(equal, equal.attribute(), dataSchema, owned)
-                        .map(Expression::isNull)
-                        .map(owned::add);
+                return column(equal, equal.attribute(), dataSchema, owned).map(Expression::isNull);
             }
             return comparison(equal, equal.attribute(), equal.value(), dataSchema, BinaryOp.EQ, true, owned);
         }
@@ -174,10 +161,10 @@ public final class SparkFilterToVortexExpression {
         if (convertedLeft.isEmpty() || convertedRight.isEmpty()) {
             return Optional.empty();
         }
-        return Optional.of(owned.add(
+        return Optional.of(
                 conjunction
                         ? Expression.and(convertedLeft.get(), convertedRight.get())
-                        : Expression.or(convertedLeft.get(), convertedRight.get())));
+                        : Expression.or(convertedLeft.get(), convertedRight.get()));
     }
 
     private static Optional<Expression> comparison(
@@ -192,13 +179,13 @@ public final class SparkFilterToVortexExpression {
         if (column.isEmpty() || (value == null && !nullSafe)) {
             return Optional.empty();
         }
-        Optional<Expression> literal = literal(value, column.get().dataType()).map(owned::add);
+        Optional<Expression> literal = literal(value, column.get().dataType(), owned);
         return literal.map(expression -> {
             Expression field = column.get().expression();
-            Expression comparison = owned.add(compare(op, column.get().dataType(), field, expression));
+            Expression comparison = compare(op, column.get().dataType(), field, expression);
             // Null-safe equality must return false for a null field, including beneath NOT.
             return nullSafe
-                    ? owned.add(Expression.and(owned.add(Expression.isNotNull(field)), comparison))
+                    ? Expression.and(owned.add(Expression.isNotNull(field)), owned.add(comparison))
                     : comparison;
         });
     }
@@ -208,33 +195,33 @@ public final class SparkFilterToVortexExpression {
         if (column.isEmpty()) {
             return Optional.empty();
         }
+        if (in.values().length == 0) {
+            return Optional.of(Expression.literal(false));
+        }
         DataType dataType = column.get().dataType();
         Expression field = column.get().expression();
         Object[] values = Arrays.stream(in.values()).filter(Objects::nonNull).toArray();
         boolean holdsNull = values.length < in.values().length;
-        if (values.length == 0 && !holdsNull) {
-            return Optional.of(owned.add(Expression.literal(false)));
-        }
         if (holdsNull || values.length > MAX_IN_DISJUNCTION) {
             // A disjunction scans the column once per value, the set once in all. A null stays in the set, so that a
             // non-match remains null beneath NOT. Float elements compare with Spark semantics; see compare(...).
             return listLiteral(values, holdsNull, dataType, owned)
-                    .map(list -> owned.add(Expression.in(field, list, SPARK_FLOAT_ORDER)));
+                    .map(list -> Expression.in(field, owned.add(list), SPARK_FLOAT_ORDER));
         }
         Expression[] comparisons = new Expression[values.length];
         for (int i = 0; i < values.length; i++) {
-            Optional<Expression> literal = literal(values[i], dataType).map(owned::add);
+            Optional<Expression> literal = literal(values[i], dataType, owned);
             if (literal.isEmpty()) {
                 return Optional.empty();
             }
             comparisons[i] = owned.add(compare(BinaryOp.EQ, dataType, field, literal.get()));
         }
-        return Optional.of(comparisons.length == 1 ? comparisons[0] : owned.add(Expression.or(comparisons)));
+        return Optional.of(Expression.or(comparisons));
     }
 
     /** A list of {@code values}, none of them null, and of a null if {@code withNull}. */
     private static Optional<Expression> listLiteral(Object[] values, boolean withNull, DataType dataType, Owned owned) {
-        Optional<Expression> elementType = literal(null, dataType).map(owned::add);
+        Optional<Expression> elementType = literal(null, dataType, owned);
         if (elementType.isEmpty()) {
             return Optional.empty();
         }
@@ -247,11 +234,11 @@ public final class SparkFilterToVortexExpression {
                 }
                 strings[i] = values[i].toString();
             }
-            return Optional.of(owned.add(Expression.literalStringList(elementType.get(), withNull, strings)));
+            return Optional.of(Expression.literalStringList(elementType.get(), withNull, strings));
         }
         List<Expression> elements = new ArrayList<>(values.length + 1);
         for (Object value : values) {
-            Optional<Expression> literal = literal(value, dataType).map(owned::add);
+            Optional<Expression> literal = literal(value, dataType, owned);
             if (literal.isEmpty()) {
                 return Optional.empty();
             }
@@ -260,8 +247,7 @@ public final class SparkFilterToVortexExpression {
         if (withNull) {
             elements.add(elementType.get());
         }
-        return Optional.of(
-                owned.add(Expression.literalList(elementType.get(), withNull, elements.toArray(new Expression[0]))));
+        return Optional.of(Expression.literalList(elementType.get(), withNull, elements.toArray(new Expression[0])));
     }
 
     /**
@@ -292,7 +278,7 @@ public final class SparkFilterToVortexExpression {
             return Optional.empty();
         }
         Expression pattern = owned.add(Expression.literal(likePattern(value, leadingWildcard, trailingWildcard)));
-        return Optional.of(owned.add(Expression.like(column.get().expression(), pattern, false, false)));
+        return Optional.of(Expression.like(column.get().expression(), pattern, false, false));
     }
 
     private static String likePattern(String value, boolean leadingWildcard, boolean trailingWildcard) {
@@ -345,6 +331,10 @@ public final class SparkFilterToVortexExpression {
             }
         }
         return null;
+    }
+
+    private static Optional<Expression> literal(Object value, DataType dataType, Owned owned) {
+        return literal(value, dataType).map(owned::add);
     }
 
     private static Optional<Expression> literal(Object value, DataType dataType) {
@@ -498,12 +488,6 @@ public final class SparkFilterToVortexExpression {
         private Expression add(Expression expression) {
             expressions.add(expression);
             return expression;
-        }
-
-        /** Leaves {@code result} for the caller to close. */
-        private Optional<Expression> release(Optional<Expression> result) {
-            result.ifPresent(kept -> expressions.removeIf(expression -> expression == kept));
-            return result;
         }
 
         @Override

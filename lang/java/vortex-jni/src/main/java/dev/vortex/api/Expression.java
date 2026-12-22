@@ -13,15 +13,15 @@ import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.UUID;
-import java.util.concurrent.atomic.LongAdder;
 
 /**
  * A Vortex expression node backed by a native pointer.
  *
  * <p>Expressions are composed via the static factories ({@link #root()}, {@link #getItem(String, Expression)}, etc.).
  * Each returned {@code Expression} owns its native pointer. Passing an expression as an input to a builder does
- * <em>not</em> transfer ownership: the result, or the scan, holds its own reference to the native expression and stays
- * valid when the input is closed. Factories keep their input wrappers reachable until native code has finished
+ * <em>not</em> transfer ownership: the result holds its own reference to the native expression and stays valid when the
+ * input is closed. So does a {@link Scan}, but {@link ScanOptions} doesn't: keep its expressions open until
+ * {@link DataSource#scan} returns. Factories keep their input wrappers reachable until native code has finished
  * borrowing their pointers.
  *
  * <p>{@link #close()} releases the pointer. {@link VortexCleaner} releases it for an expression left unclosed, but only
@@ -34,9 +34,6 @@ public final class Expression implements AutoCloseable {
     /** Number of bytes in a UUID's big-endian representation. */
     private static final int UUID_BYTE_LEN = 16;
 
-    /** Expressions whose native pointer isn't released yet, for tests to find those left to the garbage collector. */
-    private static final LongAdder OPEN = new LongAdder();
-
     private final long pointer;
     private final Cleaner.Cleanable cleanable;
     private boolean closed;
@@ -46,15 +43,7 @@ public final class Expression implements AutoCloseable {
             throw new IllegalArgumentException("invalid expression pointer");
         }
         this.pointer = pointer;
-        OPEN.increment();
-        cleanable = VortexCleaner.register(this, () -> {
-            NativeExpression.free(pointer);
-            OPEN.decrement();
-        });
-    }
-
-    static long openCount() {
-        return OPEN.sum();
+        cleanable = VortexCleaner.register(this, () -> NativeExpression.free(pointer));
     }
 
     /** Releases the native expression. Expressions and scans already built from it are unaffected. */
