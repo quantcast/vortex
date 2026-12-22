@@ -13,6 +13,7 @@ import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.atomic.LongAdder;
 
 /**
  * A Vortex expression node backed by a native pointer.
@@ -33,6 +34,9 @@ public final class Expression implements AutoCloseable {
     /** Number of bytes in a UUID's big-endian representation. */
     private static final int UUID_BYTE_LEN = 16;
 
+    /** Expressions whose native pointer isn't released yet, for tests to find those left to the garbage collector. */
+    private static final LongAdder OPEN = new LongAdder();
+
     private final long pointer;
     private final Cleaner.Cleanable cleanable;
     private boolean closed;
@@ -42,7 +46,15 @@ public final class Expression implements AutoCloseable {
             throw new IllegalArgumentException("invalid expression pointer");
         }
         this.pointer = pointer;
-        cleanable = VortexCleaner.register(this, () -> NativeExpression.free(pointer));
+        OPEN.increment();
+        cleanable = VortexCleaner.register(this, () -> {
+            NativeExpression.free(pointer);
+            OPEN.decrement();
+        });
+    }
+
+    static long openCount() {
+        return OPEN.sum();
     }
 
     /** Releases the native expression. Expressions and scans already built from it are unaffected. */

@@ -3,26 +3,35 @@
 
 package dev.vortex.spark.read;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.vortex.api.Expression;
+import dev.vortex.api.OpenExpressions;
 import java.math.BigDecimal;
 import java.sql.Date;
 import java.sql.Timestamp;
+import java.util.Optional;
 import java.util.stream.IntStream;
+import org.apache.spark.sql.sources.AlwaysFalse;
+import org.apache.spark.sql.sources.AlwaysTrue;
 import org.apache.spark.sql.sources.And;
 import org.apache.spark.sql.sources.EqualNullSafe;
 import org.apache.spark.sql.sources.EqualTo;
 import org.apache.spark.sql.sources.Filter;
 import org.apache.spark.sql.sources.GreaterThan;
+import org.apache.spark.sql.sources.GreaterThanOrEqual;
 import org.apache.spark.sql.sources.In;
 import org.apache.spark.sql.sources.IsNotNull;
 import org.apache.spark.sql.sources.IsNull;
+import org.apache.spark.sql.sources.LessThan;
+import org.apache.spark.sql.sources.LessThanOrEqual;
 import org.apache.spark.sql.sources.Not;
 import org.apache.spark.sql.sources.Or;
 import org.apache.spark.sql.sources.StringContains;
+import org.apache.spark.sql.sources.StringEndsWith;
 import org.apache.spark.sql.sources.StringStartsWith;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructType;
@@ -115,6 +124,46 @@ final class SparkFilterToVortexExpressionTest {
                 assertNotNull(negated);
             }
         }
+    }
+
+    @Test
+    void closesEveryExpressionButTheConvertedFilter() throws Exception {
+        Object[] names = IntStream.range(0, 1000).mapToObj(n -> "key-" + n).toArray();
+        Filter unsupported = new EqualTo("missing", 7);
+        Filter[] filters = {
+            new AlwaysTrue(),
+            new AlwaysFalse(),
+            new And(new GreaterThan("id", 1), new LessThan("nested.value", 9L)),
+            new Or(new GreaterThanOrEqual("double", 1.0), new LessThanOrEqual("float", 2.0f)),
+            new Not(new EqualTo("id", 7)),
+            new IsNull("name"),
+            new IsNotNull("name"),
+            new EqualNullSafe("id", null),
+            new EqualNullSafe("id", 7),
+            new In("name", names),
+            new In("name", new Object[] {"a", "b", null}),
+            new In("name", new Object[] {"a", "b"}),
+            new In("id", IntStream.range(0, 100).boxed().toArray()),
+            new In("id", new Object[] {7}),
+            new In("id", new Object[0]),
+            new StringStartsWith("name", "a"),
+            new StringEndsWith("name", "a"),
+            new StringContains("name", "a"),
+            // Unsupported, after part of it is converted.
+            new And(new In("name", names), unsupported),
+            new In("id", new Object[] {1, "two"}),
+        };
+        long open = OpenExpressions.settledCount();
+        for (Filter filter : filters) {
+            boolean pushable = SparkFilterToVortexExpression.isPushable(filter, SCHEMA);
+            assertEquals(open, OpenExpressions.count(), () -> "isPushable " + filter);
+            Optional<Expression> converted = SparkFilterToVortexExpression.convert(filter, SCHEMA);
+            assertEquals(open + (pushable ? 1 : 0), OpenExpressions.count(), () -> "convert " + filter);
+            converted.ifPresent(Expression::close);
+            assertEquals(open, OpenExpressions.count(), () -> "close " + filter);
+        }
+        SparkFilterToVortexExpression.convertSupported(filters, SCHEMA).ifPresent(Expression::close);
+        assertEquals(open, OpenExpressions.count());
     }
 
     @Test
