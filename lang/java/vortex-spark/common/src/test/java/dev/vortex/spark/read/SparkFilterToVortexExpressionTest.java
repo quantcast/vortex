@@ -106,10 +106,11 @@ final class SparkFilterToVortexExpressionTest {
 
     @Test
     void leavesTheConvertedFilterOpen() {
-        Filter in = new In("name", IntStream.range(0, 1000).mapToObj(n -> "key-" + n).toArray());
+        Filter in = new In(
+                "name", IntStream.range(0, 1000).mapToObj(n -> "key-" + n).toArray());
         for (Filter filter : new Filter[] {in, new Not(in), new And(in, new IsNotNull("id")), new EqualTo("id", 7)}) {
-            try (Expression converted =
-                            SparkFilterToVortexExpression.convert(filter, SCHEMA).orElseThrow();
+            try (Expression converted = SparkFilterToVortexExpression.convert(filter, SCHEMA)
+                            .orElseThrow();
                     Expression negated = Expression.not(converted)) {
                 assertNotNull(negated);
             }

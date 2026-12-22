@@ -85,7 +85,9 @@ public final class Expression implements AutoCloseable {
 
     /** Shortcut for {@code getItem(fieldName, root())}. */
     public static Expression column(String fieldName) {
-        return getItem(fieldName, root());
+        try (Expression root = root()) {
+            return getItem(fieldName, root);
+        }
     }
 
     /**
@@ -98,7 +100,9 @@ public final class Expression implements AutoCloseable {
         }
         Expression expr = root();
         for (String name : fieldNames) {
-            expr = getItem(name, expr);
+            try (Expression parent = expr) {
+                expr = getItem(name, parent);
+            }
         }
         return expr;
     }
@@ -345,7 +349,9 @@ public final class Expression implements AutoCloseable {
      * admitted.
      */
     public static Expression notIn(Expression value, Expression list) {
-        return not(in(value, list));
+        try (Expression in = in(value, list)) {
+            return not(in);
+        }
     }
 
     /** The parameter {@code name} of the lambda whose body this is, as in {@link #listTransform}. */

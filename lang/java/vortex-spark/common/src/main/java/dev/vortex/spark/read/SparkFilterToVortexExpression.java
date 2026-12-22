@@ -70,9 +70,9 @@ public final class SparkFilterToVortexExpression {
 
     /** Returns whether the complete filter can be evaluated by Vortex for {@code dataSchema}. */
     public static boolean isPushable(Filter filter, StructType dataSchema) {
-        Optional<Expression> converted = convert(filter, dataSchema);
-        converted.ifPresent(Expression::close);
-        return converted.isPresent();
+        try (Owned owned = new Owned()) {
+            return convert(filter, dataSchema, owned).isPresent();
+        }
     }
 
     /**
@@ -95,9 +95,8 @@ public final class SparkFilterToVortexExpression {
             for (Filter filter : filters) {
                 Optional<Expression> converted = convert(filter, dataSchema, owned);
                 if (converted.isPresent()) {
-                    combined = combined == null
-                            ? converted.get()
-                            : owned.add(Expression.and(combined, converted.get()));
+                    combined =
+                            combined == null ? converted.get() : owned.add(Expression.and(combined, converted.get()));
                 }
             }
             return owned.release(Optional.ofNullable(combined));
@@ -118,21 +117,26 @@ public final class SparkFilterToVortexExpression {
             return combine(or.left(), or.right(), dataSchema, false, owned);
         }
         if (filter instanceof Not not) {
-            return convert(not.child(), dataSchema, owned).map(child -> owned.add(Expression.not(child)));
+            return convert(not.child(), dataSchema, owned).map(Expression::not).map(owned::add);
         }
         if (filter instanceof IsNull isNull) {
-            return isNull(isNull, isNull.attribute(), dataSchema, owned);
+            return column(isNull, isNull.attribute(), dataSchema, owned)
+                    .map(Expression::isNull)
+                    .map(owned::add);
         }
         if (filter instanceof IsNotNull isNotNull) {
-            return resolveColumn(isNotNull, isNotNull.attribute(), dataSchema, owned)
-                    .map(column -> owned.add(Expression.isNotNull(column.expression())));
+            return column(isNotNull, isNotNull.attribute(), dataSchema, owned)
+                    .map(Expression::isNotNull)
+                    .map(owned::add);
         }
         if (filter instanceof EqualTo equal) {
             return comparison(equal, equal.attribute(), equal.value(), dataSchema, BinaryOp.EQ, false, owned);
         }
         if (filter instanceof EqualNullSafe equal) {
             if (equal.value() == null) {
-                return isNull(equal, equal.attribute(), dataSchema, owned);
+                return column(equal, equal.attribute(), dataSchema, owned)
+                        .map(Expression::isNull)
+                        .map(owned::add);
             }
             return comparison(equal, equal.attribute(), equal.value(), dataSchema, BinaryOp.EQ, true, owned);
         }
@@ -161,11 +165,6 @@ public final class SparkFilterToVortexExpression {
             return stringMatch(contains, contains.attribute(), contains.value(), dataSchema, true, true, owned);
         }
         return Optional.empty();
-    }
-
-    private static Optional<Expression> isNull(Filter filter, String attribute, StructType dataSchema, Owned owned) {
-        return resolveColumn(filter, attribute, dataSchema, owned)
-                .map(column -> owned.add(Expression.isNull(column.expression())));
     }
 
     private static Optional<Expression> combine(
@@ -234,8 +233,7 @@ public final class SparkFilterToVortexExpression {
     }
 
     /** A list of {@code values}, none of them null, and of a null if {@code withNull}. */
-    private static Optional<Expression> listLiteral(
-            Object[] values, boolean withNull, DataType dataType, Owned owned) {
+    private static Optional<Expression> listLiteral(Object[] values, boolean withNull, DataType dataType, Owned owned) {
         Optional<Expression> elementType = literal(null, dataType).map(owned::add);
         if (elementType.isEmpty()) {
             return Optional.empty();
@@ -262,8 +260,8 @@ public final class SparkFilterToVortexExpression {
         if (withNull) {
             elements.add(elementType.get());
         }
-        return Optional.of(owned.add(
-                Expression.literalList(elementType.get(), withNull, elements.toArray(new Expression[0]))));
+        return Optional.of(
+                owned.add(Expression.literalList(elementType.get(), withNull, elements.toArray(new Expression[0]))));
     }
 
     /**
@@ -313,6 +311,10 @@ public final class SparkFilterToVortexExpression {
             pattern.append('%');
         }
         return pattern.toString();
+    }
+
+    private static Optional<Expression> column(Filter filter, String attribute, StructType schema, Owned owned) {
+        return resolveColumn(filter, attribute, schema, owned).map(ResolvedColumn::expression);
     }
 
     private static Optional<ResolvedColumn> resolveColumn(
