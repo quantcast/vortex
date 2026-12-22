@@ -61,8 +61,6 @@ import org.apache.spark.unsafe.types.UTF8String;
 
 /** Converts Spark's stable V1 file filters into Vortex expressions. */
 public final class SparkFilterToVortexExpression {
-    // Up to this many values a disjunction of equalities is cheap and prunes zones value by value.
-    private static final int MAX_IN_DISJUNCTION = 16;
     /** Spark SQL makes {@code -0.0} equal to {@code 0.0}, and makes all {@code NaN} values equal and greatest. */
     private static final FloatOrder SPARK_FLOAT_ORDER = FloatOrder.CANONICAL;
 
@@ -195,28 +193,20 @@ public final class SparkFilterToVortexExpression {
         if (column.isEmpty()) {
             return Optional.empty();
         }
-        if (in.values().length == 0) {
-            return Optional.of(Expression.literal(false));
-        }
         DataType dataType = column.get().dataType();
         Expression field = column.get().expression();
         Object[] values = Arrays.stream(in.values()).filter(Objects::nonNull).toArray();
         boolean holdsNull = values.length < in.values().length;
-        if (holdsNull || values.length > MAX_IN_DISJUNCTION) {
-            // A disjunction scans the column once per value, the set once in all. A null stays in the set, so that a
-            // non-match remains null beneath NOT. Float elements compare with Spark semantics; see compare(...).
-            return listLiteral(values, holdsNull, dataType, owned)
-                    .map(list -> Expression.in(field, owned.add(list), SPARK_FLOAT_ORDER));
+
+        if (values.length == 1 && !holdsNull) {
+            return literal(values[0], dataType, owned).map(literal -> compare(BinaryOp.EQ, dataType, field, literal));
         }
-        Expression[] comparisons = new Expression[values.length];
-        for (int i = 0; i < values.length; i++) {
-            Optional<Expression> literal = literal(values[i], dataType, owned);
-            if (literal.isEmpty()) {
-                return Optional.empty();
-            }
-            comparisons[i] = owned.add(compare(BinaryOp.EQ, dataType, field, literal.get()));
-        }
-        return Optional.of(Expression.or(comparisons));
+
+        // A null element keeps SQL's three-valued IN, so a non-match beneath NOT stays null rather than true. The
+        // native set answers a list of any length in one pass, where an OR of equalities grows with the list. Float
+        // elements compare with Spark semantics; see compare(...).
+        return listLiteral(values, holdsNull, dataType, owned)
+                .map(list -> Expression.in(field, owned.add(list), SPARK_FLOAT_ORDER));
     }
 
     /** A list of {@code values}, none of them null, and of a null if {@code withNull}. */

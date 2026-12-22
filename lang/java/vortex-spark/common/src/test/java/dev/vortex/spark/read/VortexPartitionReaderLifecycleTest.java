@@ -104,7 +104,6 @@ final class VortexPartitionReaderLifecycleTest {
 
     @Test
     void theScanOutlivesTheClosedFilter() throws Exception {
-        // Enough values for a list, rather than a disjunction.
         Object[] values = IntStream.range(11, 100).boxed().toArray();
         try (VortexPartitionReader reader = open(new In("value", values), new LessThan("value", 12))) {
             assertTrue(reader.next());
