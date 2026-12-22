@@ -153,17 +153,22 @@ public final class VortexPartitionReader implements PartitionReader<ColumnarBatc
                     columnShapes[i] = projection.shape(vectorSlots[i]);
                 }
             }
-            // Filters are converted against this file's own columns. Spark evaluates every data filter above the
-            // scan anyway, so one that reads a column this file lacks, or compares one it stores in another type, is
-            // dropped rather than pushed.
-            buildFilterExpression(pushedFilters, dataSchema, arrowFields).ifPresent(options::filter);
             Optional<SplitRows> rows = splitRows(file, dataSource.rowCount());
             if (rows.isPresent() && rows.get().count() == 0) {
                 // The native scan reads a range of 0 to 0 as the whole file.
                 close();
             } else {
                 rows.ifPresent(range -> options.rowRangeBegin(range.begin()).rowRangeEnd(range.end()));
-                scan = dataSource.scan(options.build());
+                // Filters are converted against this file's own columns. Spark evaluates every data filter above the
+                // scan anyway, so one that reads a column this file lacks, or compares one it stores in another
+                // type, is dropped rather than pushed.
+                try (Expression filter = buildFilterExpression(pushedFilters, dataSchema, arrowFields)
+                        .orElse(null)) {
+                    if (filter != null) {
+                        options.filter(filter);
+                    }
+                    scan = dataSource.scan(options.build());
+                }
             }
         } catch (RuntimeException | Error e) {
             closeAfterFailure(e);
@@ -240,15 +245,7 @@ public final class VortexPartitionReader implements PartitionReader<ColumnarBatc
         if (filters == null || filters.length == 0) {
             return Optional.empty();
         }
-        StructType filterable = ReadTypes.filterable(dataSchema, fileFields, filters);
-        Expression combined = null;
-        for (Filter filter : filters) {
-            Optional<Expression> converted = SparkFilterToVortexExpression.convert(filter, filterable);
-            if (converted.isPresent()) {
-                combined = combined == null ? converted.get() : Expression.and(combined, converted.get());
-            }
-        }
-        return Optional.ofNullable(combined);
+        return SparkFilterToVortexExpression.convert(filters, ReadTypes.filterable(dataSchema, fileFields, filters));
     }
 
     @Override
