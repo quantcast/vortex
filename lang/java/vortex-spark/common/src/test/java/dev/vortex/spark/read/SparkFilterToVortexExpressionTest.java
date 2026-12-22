@@ -128,6 +128,7 @@ final class SparkFilterToVortexExpressionTest {
             new In("id", IntStream.range(0, 100).boxed().toArray()),
             new In("id", new Object[] {7}),
             new In("id", new Object[0]),
+            new In("name", new Object[0]),
             new StringStartsWith("name", "a"),
             new StringEndsWith("name", "a"),
             new StringContains("name", "a"),

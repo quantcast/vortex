@@ -102,7 +102,7 @@ public final class VortexInFilterTest {
                 .flatMap(filter -> Stream.of(Arguments.of("v1", filter), Arguments.of("v2", filter)));
     }
 
-    /** Eighteen values, past the size at which the connector pushes a set instead of a disjunction. */
+    /** Eighteen values, past the size at which zones are pruned value by value. */
     private static String many(IntFunction<String> value) {
         return IntStream.range(0, 18).mapToObj(value).collect(Collectors.joining(", "));
     }
