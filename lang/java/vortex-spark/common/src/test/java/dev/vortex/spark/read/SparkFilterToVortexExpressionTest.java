@@ -4,8 +4,10 @@
 package dev.vortex.spark.read;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import dev.vortex.api.Expression;
 import java.math.BigDecimal;
 import java.sql.Date;
 import java.sql.Timestamp;
@@ -13,6 +15,7 @@ import java.util.stream.IntStream;
 import org.apache.spark.sql.sources.And;
 import org.apache.spark.sql.sources.EqualNullSafe;
 import org.apache.spark.sql.sources.EqualTo;
+import org.apache.spark.sql.sources.Filter;
 import org.apache.spark.sql.sources.GreaterThan;
 import org.apache.spark.sql.sources.In;
 import org.apache.spark.sql.sources.IsNotNull;
@@ -23,6 +26,7 @@ import org.apache.spark.sql.sources.StringContains;
 import org.apache.spark.sql.sources.StringStartsWith;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructType;
+import org.apache.spark.unsafe.types.UTF8String;
 import org.junit.jupiter.api.Test;
 
 final class SparkFilterToVortexExpressionTest {
@@ -91,6 +95,42 @@ final class SparkFilterToVortexExpressionTest {
     }
 
     @Test
+    void convertsLongStringInListsOfEveryStringType() {
+        Object[] values = IntStream.range(0, 1000).mapToObj(n -> "key-" + n).toArray();
+        values[1] = UTF8String.fromString("key-1");
+        values[2] = null;
+        assertPushable(new In("name", values));
+        values[3] = 3;
+        assertFalse(SparkFilterToVortexExpression.isPushable(new In("name", values), SCHEMA));
+    }
+
+    @Test
+    void leavesTheConvertedFilterOpen() {
+        Filter in = new In("name", IntStream.range(0, 1000).mapToObj(n -> "key-" + n).toArray());
+        for (Filter filter : new Filter[] {in, new Not(in), new And(in, new IsNotNull("id")), new EqualTo("id", 7)}) {
+            try (Expression converted =
+                            SparkFilterToVortexExpression.convert(filter, SCHEMA).orElseThrow();
+                    Expression negated = Expression.not(converted)) {
+                assertNotNull(negated);
+            }
+        }
+    }
+
+    @Test
+    void convertsTheSupportedFiltersOfAConjunction() {
+        Filter supported = new EqualTo("id", 7);
+        Filter unsupported = new EqualTo("missing", 7);
+        assertTrue(SparkFilterToVortexExpression.convertSupported(new Filter[] {unsupported}, SCHEMA)
+                .isEmpty());
+        try (Expression converted = SparkFilterToVortexExpression.convertSupported(
+                                new Filter[] {supported, unsupported, new IsNotNull("name")}, SCHEMA)
+                        .orElseThrow();
+                Expression negated = Expression.not(converted)) {
+            assertNotNull(negated);
+        }
+    }
+
+    @Test
     void rejectsAnInListWithOneUnconvertibleValue() {
         assertFalse(SparkFilterToVortexExpression.isPushable(new In("id", new Object[] {1, "two", 3}), SCHEMA));
         assertFalse(SparkFilterToVortexExpression.isPushable(
@@ -136,7 +176,7 @@ final class SparkFilterToVortexExpressionTest {
         assertFalse(SparkFilterToVortexExpression.isPushable(new EqualTo("id", null), SCHEMA));
     }
 
-    private static void assertPushable(org.apache.spark.sql.sources.Filter filter) {
+    private static void assertPushable(Filter filter) {
         assertTrue(SparkFilterToVortexExpression.isPushable(filter, SCHEMA));
         assertTrue(SparkFilterToVortexExpression.convert(filter, SCHEMA).isPresent());
     }
